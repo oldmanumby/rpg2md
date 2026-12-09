@@ -20,6 +20,10 @@ Powered by **Docling v2** and **IBM Granite Docling (258M VLM and v2 500M VLM)**
 - **Multi-Engine OCR**: Seamlessly switch between Native Digital Text (0% error rate), **Apple Vision** (M2/M3 Neural Engine), **Docling RapidOCR**, **EasyOCR** (for vintage/weathered scans), and **Tesseract OCR**.
 - **Complex Table & Stat Block Parsing**: Uses IBM TableFormer and DocTags OTSL vocabulary for multi-line wrapped cells, spell progression charts, and monster stat blocks.
 - **Continuous Multi-Batch Conversion**: Interactive post-job continuation loop allows converting multiple PDFs or folders consecutively with retained or adjusted settings without restarting the script.
+- **Automatic Heading Levels**: Heading depth is chosen for each PDF automatically: from the PDF's bookmarks first, then from heading numbers (`3`, `3.2`, `3.2.1`), then from font sizes. If the result is still flat, a console warning says so. `--headings` and `--no-headings` override the choice.
+- **True Heading Depth**: When heading levels are on, headings are written at their real depth (`#` for level 1, `##` for level 2, and so on) instead of one level too deep.
+- **Level Normalization**: If the shallowest heading in a document is deeper than `#`, every heading is shifted up so the top one becomes `#`, keeping the gaps between levels.
+- **Cleaner Text**: HTML entities that leak into the text are decoded (`D&amp;D` → `D&D`), and leftover soft hyphens from line breaks are removed (a word split as `breakwa` + soft hyphen + ` ters` becomes `breakwaters`).
 
 ---
 
@@ -409,6 +413,24 @@ RPG2MD leans on Docling's layout and heading analysis, so the Markdown is only a
 - **It depends on the PDF**: results vary with how the PDF was made (digital export, scanned, OCR'd, which tool produced it).
 
 If the heading levels look wrong, try `--headings` to force Docling's full heading inference or `--no-headings` to keep flat `##` headings. After levels are chosen, RPG2MD shifts them up so the shallowest heading in the document is `#`, but it keeps the gaps between levels. So if the shallowest heading is already `#` and a later heading sits on level 4, that heading stays `####`.
+
+---
+
+## 🤖 Using rpg2md with an AI Assistant
+
+AI coding assistants can run rpg2md for you. Point the assistant at [AGENTS.md](AGENTS.md), which tells it how to use the virtual environment, avoid the interactive wizard, and check the result. Two sample requests you can paste:
+
+> Convert the PDFs in `_input` to Markdown with the `digital_rulebook` preset. Don't use the wizard, and don't download any models without asking me.
+
+```bash
+./.venv/bin/python rpg2md.py --preset digital_rulebook
+```
+
+> Convert pages 10 to 25 of `_input/Rulebook.pdf`, name images after their headings, and keep flat `##` headings.
+
+```bash
+./.venv/bin/python rpg2md.py --file "Rulebook.pdf" --pages 10-25 --naming-scheme heading --no-headings
+```
 
 ---
 

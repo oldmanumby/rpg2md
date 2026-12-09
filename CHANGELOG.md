@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.4.0] - 2026-12-08
 
 ### Added
+- Added `AGENTS.md` with instructions for AI coding assistants (use `.venv`, skip the interactive wizard, use presets or flags, don't download large models without asking, check the output), and a README section **Using rpg2md with an AI assistant** with sample requests. The README feature list now also highlights automatic heading levels, true heading depth, level normalization, and HTML entity / soft-hyphen cleanup.
 - Added **Granite Docling v2 500M** as a new, additive pipeline choice (`--pipeline granite-v2`, wizard option `[3] VLM Passover v2`), built on Docling's `granite_docling_v2_500m` preset (DocLang output). Runs on **MLX** on Apple Silicon (`--device auto`/`mps` with `mlx-vlm` installed) and falls back to Transformers otherwise. The existing Granite Docling 258M (`granite` / `vlm`) option is unchanged.
 - Added the `vintage_scans_v2` preset (`presets/vintage_scans_v2.json`) next to `vintage_scans`.
 - Added model preflight and `--download-models` support for `ibm-granite/granite-docling-v2-500m` (~1.2 GB), plus the `ibm-granite/granite-docling-258M-mlx` weights (~0.6 GB) used by the 258M pipeline when MLX is available.
