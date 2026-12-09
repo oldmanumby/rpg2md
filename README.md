@@ -262,6 +262,8 @@ In **auto** mode each PDF is handled in this order, and the console prints which
 2. **Heading numbering** (`Heading numbering found (N of M headings numbered): using heading levels from numbers`): used when the PDF has no bookmarks and at least 5 of the items Docling labeled as headings, and at least 60% of them, start with a section number (`3`, `3.2`, `3.2.1`, or `Chapter 3` / `Appendix A`) at two or more depths. The number's depth sets the level (`3` is `#`, `3.2` is `##`, `3.2.1` is `###`). Numbers must also rise in document order, so a numbered list that Docling mislabeled as headings is not trusted. Only items already labeled as headings are looked at; list items and table rows are never promoted. A heading without a number takes the level that its font size maps to on the numbered headings, or the previous heading's level if there is no match.
 3. **Font sizes** (`No usable heading numbering: using font-size heading levels`): Docling's font-style inference, for PDFs with neither bookmarks nor enough numbering.
 
+**Level normalization**: once the levels are decided, by any method (including `--headings`), RPG2MD shifts every heading up by the same amount so the shallowest heading in the document becomes `#`. Relative gaps are kept (levels 3, 5, 6 become 1, 3, 4), so two levels that the PDF kept apart stay apart. Nothing moves when the shallowest heading is already `#`. Explicit flat output (`--no-headings`) is not touched.
+
 If the result is flat (five or more headings, all on one level) auto mode writes flat `##` headings and prints a warning that suggests `--headings` or `--no-headings`.
 
 Older presets that store `true` or `false` keep working unchanged. A `--headings` or `--no-headings` flag on the command line overrides the preset.
@@ -393,6 +395,20 @@ Docling does the heavy lifting: layout analysis, multi-column reading order, OCR
 - **Batch loop**: convert several PDFs or folders in a row without restarting.
 
 In short, RPG2MD is a convenience layer built for RPG books rather than a different converter. Docling's own CLI can produce similar Markdown, but with more configuration and less organized output.
+
+---
+
+## ⚠️ Known Issues
+
+RPG2MD leans on Docling's layout and heading analysis, so the Markdown is only as good as what the PDF gives it. Please check the output before you rely on it. A few things you may run into:
+
+- **Heading levels without bookmarks or numbers**: if a PDF has no bookmarks and its headings aren't numbered, the levels are guessed from font size. That guess is often right for the top levels, but deeper levels (H3 to H6) can end up lumped together on one level.
+- **Glued-together words**: when a word is split across a line break, RPG2MD can't always tell a real hyphen from a line-break hyphen, and some PDFs have no space at all where one should be. You may see things like `psionicsusing` or `youmold`.
+- **Complex tables**: tables with several header rows, merged cells or unusual layouts can come out broken.
+- **False headings**: bold run-in labels and stat-block text (for example `Casting Time…`, `TRAITS`, `ACTIONS`) can be picked up as headings.
+- **It depends on the PDF**: results vary with how the PDF was made (digital export, scanned, OCR'd, which tool produced it).
+
+If the heading levels look wrong, try `--headings` to force Docling's full heading inference or `--no-headings` to keep flat `##` headings. After levels are chosen, RPG2MD shifts them up so the shallowest heading in the document is `#`, but it keeps the gaps between levels. So if the shallowest heading is already `#` and a later heading sits on level 4, that heading stays `####`.
 
 ---
 

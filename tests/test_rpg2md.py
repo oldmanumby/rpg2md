@@ -551,6 +551,44 @@ Here is another image:
         rpg2md.set_heading_mode("off")
 
 
+    def test_heading_level_normalization(self):
+        """Headings shift up so the shallowest is level 1; relative gaps are kept."""
+        shifted = self._heading_doc([
+            ("heading", "Top", 3), ("heading", "Sub", 4), ("heading", "Deep", 6), ("heading", "Sub 2", 4),
+        ])
+        self.assertEqual(rpg2md.normalize_heading_levels(shifted), 2)
+        self.assertEqual([lvl for _, lvl in self._levels(shifted)], [1, 2, 4, 2])
+
+        already = self._heading_doc([("heading", "Top", 1), ("heading", "Orphan-looking", 4)])
+        self.assertEqual(rpg2md.normalize_heading_levels(already), 0)
+        self.assertEqual([lvl for _, lvl in self._levels(already)], [1, 4])
+
+        self.assertEqual(rpg2md.normalize_heading_levels(self._heading_doc([("text", "Body", 0)])), 0)
+
+    def test_heading_level_normalization_in_result(self):
+        """Normalization runs for every true-level output, including bookmarks and --headings, never for flat."""
+        def doc():
+            return self._heading_doc([("heading", "A", 2), ("heading", "B", 3), ("heading", "C", 2)])
+
+        for mode in ("bookmarks", "fallback", "forced"):
+            rpg2md.set_heading_mode(mode)
+            d = doc()
+            use_levels, notes = rpg2md.describe_heading_result(d, mode)
+            self.assertTrue(use_levels, mode)
+            self.assertEqual([lvl for _, lvl in self._levels(d)], [1, 2, 1], mode)
+            self.assertTrue(any("shifted up by 1" in n for n in notes), mode)
+
+        flat = self._heading_doc([("heading", f"S{n}", 3) for n in range(6)])
+        use_levels, _ = rpg2md.describe_heading_result(flat, "bookmarks")
+        self.assertFalse(use_levels)
+        self.assertEqual([lvl for _, lvl in self._levels(flat)], [3] * 6)
+
+        off = doc()
+        self.assertEqual(rpg2md.describe_heading_result(off, "off"), (False, []))
+        self.assertEqual([lvl for _, lvl in self._levels(off)], [2, 3, 2])
+        rpg2md.set_heading_mode("off")
+
+
     def test_cleanup_markdown_text(self):
         """Decode leaked HTML entities and drop soft hyphens, but not in code or table pipes."""
         clean = rpg2md.cleanup_markdown_text

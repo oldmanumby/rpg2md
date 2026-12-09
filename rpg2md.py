@@ -1244,6 +1244,25 @@ def set_heading_mode(mode: str) -> None:
     _heading_report.clear()
 
 
+def normalize_heading_levels(doc: DoclingDocument) -> int:
+    """Shift section headings up so the shallowest one in the document is level 1.
+
+    Relative gaps are kept (levels 3, 5, 6 become 1, 3, 4) rather than closed, so the
+    difference between two heading levels still reflects how the PDF distinguished them.
+    Only SectionHeaderItems are changed; a TitleItem is already written as '#'.
+    Returns the number of levels shifted (0 when the shallowest heading is already level 1).
+    """
+    headings = [item for item, _ in doc.iterate_items() if isinstance(item, SectionHeaderItem)]
+    if not headings:
+        return 0
+    shift = min(h.level for h in headings) - 1
+    if shift <= 0:
+        return 0
+    for h in headings:
+        h.level = h.level - shift
+    return shift
+
+
 def describe_heading_result(doc: DoclingDocument, mode: str) -> Tuple[bool, List[str]]:
     """Decide how to write the headings and which console notes to print after conversion.
 
@@ -1254,6 +1273,9 @@ def describe_heading_result(doc: DoclingDocument, mode: str) -> Tuple[bool, List
     if mode == HEADING_MODE_OFF:
         return False, notes
     if mode == HEADING_MODE_FORCED:
+        shift = normalize_heading_levels(doc)
+        if shift:
+            notes.append(f"Heading levels shifted up by {shift} so the top heading is #")
         return True, notes
 
     if mode == HEADING_MODE_FALLBACK:
@@ -1273,6 +1295,9 @@ def describe_heading_result(doc: DoclingDocument, mode: str) -> Tuple[bool, List
             "or --no-headings to keep flat ## headings and silence this warning."
         )
         return False, notes
+    shift = normalize_heading_levels(doc)
+    if shift:
+        notes.append(f"Heading levels shifted up by {shift} so the top heading is #")
     return True, notes
 
 
