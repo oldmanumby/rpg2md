@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Upgraded the Docling stack to `docling[vlm,rapidocr]>=2.157.0` (the `rapidocr` extra adds `onnxruntime`, which Docling's default RapidOCR engine now needs; docling-core 2.110, docling-ibm-models 4.0.5, docling-parse 7.29) with `mlx-vlm>=0.8.1` and `transformers>=5.23.0,<6` in `requirements.txt`; `mlx-vlm` is no longer an optional, commented-out line. Docling's reading-order, heading-hierarchy and Markdown serializer updates can shift heading depth (`##` vs `#####`) and whitespace in output compared with 1.3.x; image naming by preceding heading still works.
+- Docling's heading-hierarchy inference (added upstream in Docling 2.106, off by default there) is now off by default in RPG2MD as well, restoring the flat `##` headings of 1.3.x. RPG2MD had always switched it on, but it only started changing output once Docling 2.144 let its font-style signal run without `generate_parsed_pages`; on the 4-page Shadowrun sample that pushed headings such as `## Forging a legend` down to `#####`. Pass `--headings` (or answer yes to the wizard's Advanced heading-hierarchy question) to turn the inference back on. The built-in presets now set `"no_headings": true`.
 - MLX detection now requires both `mlx` and `mlx-vlm` to be importable (previously only `mlx.core`).
 - Replaced the deprecated Docling `force_full_page_ocr` option with `mode=OcrMode.FULL_PAGE` (otherwise `OcrMode.DEFAULT`) for all OCR engines.
 

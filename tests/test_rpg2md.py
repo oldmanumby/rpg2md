@@ -332,6 +332,32 @@ Here is another image:
         finally:
             shutil.rmtree(temp_dir)
 
+    def test_heading_hierarchy_off_by_default(self):
+        """Docling's heading-hierarchy inference stays off by default (flat ## headings, as in 1.3.x)."""
+        from docling.datamodel.base_models import InputFormat
+
+        base = dict(
+            pipeline="modular", device="cpu", threads=4, no_images=True, scale=1.0, vlm="none",
+            vlm_words=5, ocr="none", ocr_scale=2.0, force_ocr=False, table_mode="fast",
+            table_images=False,
+        )
+
+        def hierarchy_enabled(**overrides):
+            args = argparse.Namespace(**{**base, **overrides})
+            opts = rpg2md.build_converter(args).format_to_options[InputFormat.PDF].pipeline_options
+            return opts.heading_hierarchy_options.enabled
+
+        # Default (no flag, no preset): inference disabled
+        self.assertFalse(hierarchy_enabled(no_headings=True))
+        # Opt-in via --headings
+        self.assertTrue(hierarchy_enabled(no_headings=False))
+
+        # Built-in presets keep the inference off
+        for preset in sorted((rpg2md.BASE_DIR / "presets").glob("*.json")):
+            data = json.loads(preset.read_text(encoding="utf-8"))
+            self.assertTrue(data.get("no_headings"), msg=f"{preset.name} should keep no_headings=true")
+
+
 
 if __name__ == "__main__":
     unittest.main()

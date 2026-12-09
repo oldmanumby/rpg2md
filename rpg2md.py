@@ -254,7 +254,7 @@ def save_preset(
         "force_ocr": getattr(args, "force_ocr", False),
         "table_mode": getattr(args, "table_mode", "accurate"),
         "table_images": getattr(args, "table_images", False),
-        "no_headings": getattr(args, "no_headings", False),
+        "no_headings": getattr(args, "no_headings", True),
         "device": getattr(args, "device", "auto"),
         "threads": getattr(args, "threads", get_optimal_threads()),
     }
@@ -774,7 +774,7 @@ def run_interactive_wizard(args: argparse.Namespace) -> argparse.Namespace:
         print("-- Advanced Settings (Only shown if [2] Advanced was chosen)")
         print("------------------------------------------------------------\n")
 
-        args.no_headings = not prompt_yn("Enable automatic heading hierarchy (#, ##, ###)?", default_yes=True)
+        args.no_headings = not prompt_yn("Enable automatic heading hierarchy (#, ##, ###)?", default_yes=not getattr(args, "no_headings", True))
 
         if not args.no_images:
             naming_choice = prompt_choice_custom(
@@ -1098,7 +1098,10 @@ def main():
     # Tables & Structure
     parser.add_argument("--table-mode", choices=["accurate", "fast", "none"], default="accurate", help="Table structure mode")
     parser.add_argument("--table-images", action="store_true", help="Save visual snapshot images of tables")
-    parser.add_argument("--no-headings", action="store_true", help="Disable automatic heading hierarchy (#, ##, ###)")
+    parser.add_argument("--headings", dest="no_headings", action="store_false", default=argparse.SUPPRESS, help="Enable Docling's automatic heading hierarchy inference (#, ##, ###, ...). Heading hierarchy is off unless this flag is given")
+    parser.add_argument("--no-headings", dest="no_headings", action="store_true", default=argparse.SUPPRESS, help="Keep heading hierarchy inference off (the default)")
+
+    parser.set_defaults(no_headings=True)
 
     # Performance
     parser.add_argument("--device", choices=["auto", "mps", "cpu", "cuda"], default="auto", help="Compute accelerator device")

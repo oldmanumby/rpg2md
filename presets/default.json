@@ -16,7 +16,7 @@
   "force_ocr": false,
   "table_mode": "accurate",
   "table_images": false,
-  "no_headings": false,
+  "no_headings": true,
   "device": "auto",
   "threads": 10
 }
