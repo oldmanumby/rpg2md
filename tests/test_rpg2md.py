@@ -358,6 +358,37 @@ Here is another image:
             self.assertTrue(data.get("no_headings"), msg=f"{preset.name} should keep no_headings=true")
 
 
+    def test_true_heading_levels_serializer(self):
+        """With --headings, Markdown headings use '#' x SectionHeaderItem.level; a title stays '#'."""
+        from docling_core.types.doc.document import DoclingDocument
+        from docling_core.types.doc import ImageRefMode
+
+        doc = DoclingDocument(name="headings")
+        doc.add_title(text="Book Title")
+        for level in range(1, 7):
+            doc.add_heading(text=f"Level {level}", level=level)
+
+        temp_dir = Path(tempfile.mkdtemp())
+        try:
+            default_md = temp_dir / "default.md"
+            doc.save_as_markdown(filename=default_md, artifacts_dir=temp_dir / "a", image_mode=ImageRefMode.PLACEHOLDER)
+            true_md = temp_dir / "true.md"
+            rpg2md.save_markdown_true_heading_levels(
+                doc=doc, filename=true_md, artifacts_dir=temp_dir / "b", image_mode=ImageRefMode.PLACEHOLDER
+            )
+            default_heads = [l for l in default_md.read_text(encoding="utf-8").splitlines() if l.startswith("#")]
+            true_heads = [l for l in true_md.read_text(encoding="utf-8").splitlines() if l.startswith("#")]
+        finally:
+            shutil.rmtree(temp_dir)
+
+        # Docling default: level + 1 hashes, levels 5 and 6 both ######
+        self.assertEqual(default_heads, ["# Book Title", "## Level 1", "### Level 2", "#### Level 3",
+                                         "##### Level 4", "###### Level 5", "###### Level 6"])
+        # True levels: '#' x level, clamped to 6; title stays '#'
+        self.assertEqual(true_heads, ["# Book Title", "# Level 1", "## Level 2", "### Level 3",
+                                      "#### Level 4", "##### Level 5", "###### Level 6"])
+
+
 
 if __name__ == "__main__":
     unittest.main()

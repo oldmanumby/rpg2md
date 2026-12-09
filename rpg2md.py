@@ -67,6 +67,12 @@ from docling.document_converter import DocumentConverter, PdfFormatOption
 from docling.pipeline.standard_pdf_pipeline import StandardPdfPipeline
 from docling.pipeline.vlm_pipeline import VlmPipeline
 from docling_core.types.doc import ImageRefMode
+from docling_core.types.doc.document import DoclingDocument, SectionHeaderItem, TitleItem
+from docling_core.transforms.serializer.markdown import (
+    MarkdownDocSerializer,
+    MarkdownParams,
+    MarkdownTextSerializer,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -971,6 +977,54 @@ def postprocess_assets_and_links(
 # Main Conversion Workflow
 # ---------------------------------------------------------------------------
 
+class TrueLevelMarkdownTextSerializer(MarkdownTextSerializer):
+    """Markdown text serializer that writes section headings at Docling's own level.
+
+    Docling's default Markdown serializer writes ``min(level + 1, 6)`` hashes for a
+    SectionHeaderItem (reserving ``#`` for a document title), so inferred levels come out one
+    level too deep and levels 5 and 6 both become ``######``. This subclass writes
+    ``level`` hashes (clamped to 1..6). A TitleItem stays ``#``.
+    """
+
+    def _format_heading(
+        self,
+        text: str,
+        item: TitleItem | SectionHeaderItem,
+        in_table_cell: bool = False,
+    ) -> str:
+        if in_table_cell:
+            return text
+        num_hashes = 1 if isinstance(item, TitleItem) else max(1, min(item.level, 6))
+        return f"{num_hashes * '#'} {text}"
+
+
+def save_markdown_true_heading_levels(
+    doc: DoclingDocument,
+    filename: Path,
+    artifacts_dir: Path,
+    image_mode: ImageRefMode,
+) -> None:
+    """Save a DoclingDocument as Markdown with headings at Docling's true level.
+
+    Mirrors DoclingDocument.save_as_markdown() (same artifact handling and Markdown
+    parameters), but serializes with TrueLevelMarkdownTextSerializer.
+    """
+    filename = Path(filename)
+    artifacts_dir, reference_path = doc._get_output_paths(filename, artifacts_dir)
+
+    if image_mode == ImageRefMode.REFERENCED:
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+
+    new_doc = doc._make_copy_with_refmode(artifacts_dir, image_mode, None, reference_path=reference_path)
+
+    serializer = MarkdownDocSerializer(
+        doc=new_doc,
+        text_serializer=TrueLevelMarkdownTextSerializer(),
+        params=MarkdownParams(image_mode=image_mode),
+    )
+    filename.write_text(serializer.serialize().text, encoding="utf-8")
+
+
 def convert_single_pdf(
     pdf_path: Path,
     output_dir: Path,
@@ -1017,11 +1071,21 @@ def convert_single_pdf(
             result = converter.convert(str(pdf_path), page_range=page_range)
             doc = result.document
 
-            doc.save_as_markdown(
-                filename=out_md,
-                artifacts_dir=temp_raw_assets,
-                image_mode=ImageRefMode.REFERENCED if not args.no_images else ImageRefMode.PLACEHOLDER
-            )
+            if args.no_headings:
+                # Default: Docling's own Markdown export (flat ## headings, as in 1.3.x)
+                doc.save_as_markdown(
+                    filename=out_md,
+                    artifacts_dir=temp_raw_assets,
+                    image_mode=ImageRefMode.REFERENCED if not args.no_images else ImageRefMode.PLACEHOLDER
+                )
+            else:
+                # --headings: write each heading at Docling's true level
+                save_markdown_true_heading_levels(
+                    doc=doc,
+                    filename=out_md,
+                    artifacts_dir=temp_raw_assets,
+                    image_mode=ImageRefMode.REFERENCED if not args.no_images else ImageRefMode.PLACEHOLDER,
+                )
 
         img_count = 0
         if not args.no_images:
@@ -1099,9 +1163,7 @@ def main():
     parser.add_argument("--table-mode", choices=["accurate", "fast", "none"], default="accurate", help="Table structure mode")
     parser.add_argument("--table-images", action="store_true", help="Save visual snapshot images of tables")
     parser.add_argument("--headings", dest="no_headings", action="store_false", default=argparse.SUPPRESS, help="Enable Docling's automatic heading hierarchy inference (#, ##, ###, ...). Heading hierarchy is off unless this flag is given")
-    parser.add_argument("--no-headings", dest="no_headings", action="store_true", default=argparse.SUPPRESS, help="Keep heading hierarchy inference off (the default)")
-
-    parser.set_defaults(no_headings=True)
+    parser.add_argument("--no-headings", dest="no_headings", action="store_true", default=True, help="Keep heading hierarchy inference off (the default)")
 
     # Performance
     parser.add_argument("--device", choices=["auto", "mps", "cpu", "cuda"], default="auto", help="Compute accelerator device")

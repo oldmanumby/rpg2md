@@ -274,7 +274,7 @@ Run directly from terminal without prompts:
 | `--force-ocr` | *flag* | `False` | Force full-page raster OCR across every page. |
 | `--table-mode` | `accurate` \| `fast` \| `none` | `accurate` | `accurate` uses IBM TableFormer for multi-column wrapped stat blocks. |
 | `--table-images` | *flag* | `False` | Save cropped visual snapshot PNGs of tables. |
-| `--headings` | *flag* | `False` | Enable Docling's automatic heading hierarchy inference, which assigns deeper levels (`###`, `####`, `#####`) from PDF bookmarks, heading numbering and font style. Off by default, so headings stay flat `##` as in 1.3.x. |
+| `--headings` | *flag* | `False` | Enable Docling's automatic heading hierarchy inference, which assigns deeper levels (`###`, `####`, `#####`) from PDF bookmarks, heading numbering and font style. Headings are written at Docling's true level (`#` × level, so a level-1 heading is `#`). Off by default, so headings stay flat `##` as in 1.3.x. |
 | `--no-headings` | *flag* | `True` | Keep automatic heading hierarchy inference off (the default). |
 | `--device` | `auto` \| `mps` \| `cpu` \| `cuda` | `auto` | Compute device (`mps` for Apple Silicon GPU, `cuda` for NVIDIA GPU, `cpu` for generic CPU). The Granite pipelines use MLX when this is `auto` or `mps` and `mlx-vlm` is installed. |
 | `--threads` | *integer* | *Auto* | CPU worker threads (auto-detects hardware topology). |
