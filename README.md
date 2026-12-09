@@ -163,8 +163,8 @@ Choice [DEFAULT=1]:
 ------------------------------------------------------------
 
 Heading Levels (heading hierarchy):
-[1] Auto (use heading levels when the PDF has bookmarks, flat ## otherwise)
-[2] Always on (heading levels from bookmarks, numbering and font style)
+[1] Auto (levels from PDF bookmarks, else heading numbering, else font sizes)
+[2] Always on (Docling's own inference: bookmarks, numbering and font style)
 [3] Always off (flat ## headings)
 Choice [DEFAULT=1]: 
 
@@ -252,9 +252,17 @@ The preset key `no_headings` accepts three values:
 
 | Value | Meaning |
 | :--- | :--- |
-| `"auto"` | Heading levels on when the PDF has a bookmark outline, flat `##` otherwise (the built-in presets use this). |
+| `"auto"` | Heading levels chosen automatically: PDF bookmarks, else heading numbering, else font sizes (the built-in presets use this). See below. |
 | `false` | Always on (same as `--headings`). |
 | `true` | Always off, flat `##` (same as `--no-headings`). |
+
+In **auto** mode each PDF is handled in this order, and the console prints which method was used:
+
+1. **PDF bookmarks** (`Bookmarks found: using heading levels`): the outline gives the levels.
+2. **Heading numbering** (`Heading numbering found (N of M headings numbered): using heading levels from numbers`): used when the PDF has no bookmarks and at least 5 of the items Docling labeled as headings, and at least 60% of them, start with a section number (`3`, `3.2`, `3.2.1`, or `Chapter 3` / `Appendix A`) at two or more depths. The number's depth sets the level (`3` is `#`, `3.2` is `##`, `3.2.1` is `###`). Numbers must also rise in document order, so a numbered list that Docling mislabeled as headings is not trusted. Only items already labeled as headings are looked at; list items and table rows are never promoted. A heading without a number takes the level that its font size maps to on the numbered headings, or the previous heading's level if there is no match.
+3. **Font sizes** (`No usable heading numbering: using font-size heading levels`): Docling's font-style inference, for PDFs with neither bookmarks nor enough numbering.
+
+If the result is flat (five or more headings, all on one level) auto mode writes flat `##` headings and prints a warning that suggests `--headings` or `--no-headings`.
 
 Older presets that store `true` or `false` keep working unchanged. A `--headings` or `--no-headings` flag on the command line overrides the preset.
 
@@ -289,8 +297,8 @@ Older presets that store `true` or `false` keep working unchanged. A `--headings
 | `--force-ocr` | *flag* | `False` | Force full-page raster OCR across every page. |
 | `--table-mode` | `accurate` \| `fast` \| `none` | `accurate` | `accurate` uses IBM TableFormer for multi-column wrapped stat blocks. |
 | `--table-images` | *flag* | `False` | Save cropped visual snapshot PNGs of tables. |
-| `--headings` | *flag* | `False` | Force Docling's heading hierarchy inference on, with headings written at Docling's true level (`#` × level, so a level-1 heading is `#`). Overrides the bookmark auto-detection. |
-| `--no-headings` | *flag* | `False` | Force heading hierarchy inference off (flat `##` headings). Overrides the bookmark auto-detection. When neither flag is given, heading levels are **automatic**: on when the PDF has a bookmark outline, off (flat `##`, as in 1.3.x) otherwise. Each document prints a one-line note saying which mode was used, e.g. `Bookmarks found: using heading levels`. |
+| `--headings` | *flag* | `False` | Force Docling's heading hierarchy inference on, with headings written at Docling's true level (`#` × level, so a level-1 heading is `#`). Overrides the automatic heading-level detection. |
+| `--no-headings` | *flag* | `False` | Force heading hierarchy inference off (flat `##` headings). Overrides the automatic heading-level detection. When neither flag is given, heading levels are **automatic**: PDF bookmarks first, then heading numbering (`3`, `3.2`, `3.2.1`), then font sizes, with a warning if the result is still flat. Each document prints a one-line note saying which method was used, e.g. `Bookmarks found: using heading levels`. See [Heading Levels in Presets](#4-heading-levels-in-presets). |
 | `--device` | `auto` \| `mps` \| `cpu` \| `cuda` | `auto` | Compute device (`mps` for Apple Silicon GPU, `cuda` for NVIDIA GPU, `cpu` for generic CPU). The Granite pipelines use MLX when this is `auto` or `mps` and `mlx-vlm` is installed. |
 | `--threads` | *integer* | *Auto* | CPU worker threads (auto-detects hardware topology). |
 

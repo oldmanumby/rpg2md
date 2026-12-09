@@ -791,8 +791,8 @@ def run_interactive_wizard(args: argparse.Namespace) -> argparse.Namespace:
         headings_choice = prompt_choice_custom(
             "Heading Levels (heading hierarchy):",
             [
-                "Auto (use heading levels when the PDF has bookmarks, flat ## otherwise)",
-                "Always on (heading levels from bookmarks, numbering and font style)",
+                "Auto (levels from PDF bookmarks, else heading numbering, else font sizes)",
+                "Always on (Docling's own inference: bookmarks, numbering and font style)",
                 "Always off (flat ## headings)"
             ],
             default_idx=headings_default_idx,
@@ -992,21 +992,14 @@ def postprocess_assets_and_links(
 
 
 # ---------------------------------------------------------------------------
-# Heading Mode: Auto (PDF Bookmarks), On, Off
+# Heading Mode: Auto (Bookmarks > Numbering > Font Size), On, Off
 # ---------------------------------------------------------------------------
 
 # Preset / args value for args.no_headings:
-#   "auto" -> heading levels on only when the PDF has a bookmark outline (the default)
+#   "auto" -> PDF bookmarks, else heading numbering, else font sizes; warns when still flat (the default)
 #   False  -> heading levels forced on  (--headings)
 #   True   -> heading levels forced off (--no-headings)
 HEADINGS_AUTO = "auto"
-
-# Per-document switch read by the patched heading-hierarchy stage. The Docling pipeline is
-# always built with HeadingHierarchyOptions(enabled=True) for the modular pipeline, because
-# changing pipeline options between documents makes Docling rebuild the pipeline (and reload
-# its models). The stage itself is skipped per document when this flag is False.
-_heading_inference_active = True
-
 
 def normalize_headings_setting(value: Any) -> Any:
     """Normalize a preset/args no_headings value to "auto", True (off) or False (on)."""
@@ -1037,28 +1030,198 @@ def pdf_has_bookmarks(pdf_path: Path) -> bool:
         return False
 
 
-def resolve_heading_mode(setting: Any, pdf_path: Path) -> Tuple[bool, str]:
-    """Decide whether to use heading levels for one PDF.
+# How headings get their levels for one document ("heading mode"):
+#   "off"       -> flat ## headings, Docling's inference stage is skipped
+#   "forced"    -> --headings / preset false: all of Docling's signals (bookmarks, numbering, font style)
+#   "bookmarks" -> auto, PDF has bookmarks: Docling's bookmark-driven inference
+#   "fallback"  -> auto, no bookmarks: heading numbering if enough headings are numbered,
+#                  otherwise font-based inference (Docling's style signal)
+HEADING_MODE_OFF = "off"
+HEADING_MODE_FORCED = "forced"
+HEADING_MODE_BOOKMARKS = "bookmarks"
+HEADING_MODE_FALLBACK = "fallback"
 
-    Returns (use_heading_levels, one-line console note). Explicit on/off always wins;
-    "auto" turns heading levels on only when the PDF has bookmarks.
+# Heading numbering is trusted only when at least NUMBERING_MIN_COUNT headings carry a number
+# and they are at least NUMBERING_MIN_SHARE of all headings, and the numbers use at least two
+# different depths (a flat list of "1.", "2.", "3." says nothing about hierarchy).
+NUMBERING_MIN_COUNT = 5
+NUMBERING_MIN_SHARE = 0.6
+# A result with at least this many headings that all share one level counts as flat.
+FLAT_WARN_MIN_HEADINGS = 5
+
+# "3", "3.2", "3.2.1" (optional trailing dot), then whitespace, then a capital letter, digit-free
+# word start or an opening bracket/quote. Parts have at most 3 digits, so years ("2024 Rules"),
+# dice ("1d6") and dates ("12.05.2024") never match, and a lower-case continuation
+# ("10 ft. radius") is rejected too.
+_NUMBERED_HEADING_RE = re.compile(r"^\s*(\d{1,3}(?:\.\d{1,3})*)\.?\s+(?=[A-Z(\[\"'\u2018\u201c])")
+# "Chapter 3", "Appendix A", "Appendix B.2": depth = number of dotted parts.
+_CHAPTER_HEADING_RE = re.compile(
+    r"^\s*(?:chapter|appendix)\s+(?:\d{1,3}|[A-Z]|[IVXLC]{1,6})((?:\.\d{1,3})*)(?=[\s.:\-\u2013\u2014]|$)",
+    re.IGNORECASE,
+)
+
+_heading_mode = HEADING_MODE_OFF
+_heading_report: Dict[str, Any] = {}
+
+
+def heading_number_parts(text: str) -> Optional[Tuple[int, ...]]:
+    """Return the numeric parts of a leading heading number ("3.2.1" -> (3, 2, 1)), or None."""
+    m = _NUMBERED_HEADING_RE.match(text or "")
+    if m:
+        return tuple(int(part) for part in m.group(1).split("."))
+    return None
+
+
+def heading_number_depth(text: str) -> Optional[int]:
+    """Return the numbering depth of a heading text ("3" -> 1, "3.2" -> 2, "Chapter 3" -> 1), or None."""
+    parts = heading_number_parts(text)
+    if parts is not None:
+        return len(parts)
+    c = _CHAPTER_HEADING_RE.match(text or "")
+    if c:
+        return c.group(1).count(".") + 1
+    return None
+
+
+def consistent_numbering_indices(texts: List[str]) -> set:
+    """Indices of headings whose numbers form one increasing sequence in document order.
+
+    Real section numbers only go up as the document goes on ("1", "1.1", "1.2", "2", "2.1" ...).
+    A numbered list that Docling mislabeled as headings restarts at 1 and falls out of that order,
+    so the longest strictly increasing run of numbers is kept and the rest are not trusted.
+    "Chapter 3" / "Appendix A" headings carry no comparable number, so they are always kept.
+    """
+    keep = {i for i, t in enumerate(texts) if heading_number_parts(t) is None and heading_number_depth(t) is not None}
+    numbered = [(i, heading_number_parts(t)) for i, t in enumerate(texts) if heading_number_parts(t) is not None]
+    # Longest strictly increasing subsequence (n is the number of headings, so O(n^2) is fine)
+    best = [1] * len(numbered)
+    prev = [-1] * len(numbered)
+    for j in range(len(numbered)):
+        for k in range(j):
+            if numbered[k][1] < numbered[j][1] and best[k] + 1 > best[j]:
+                best[j] = best[k] + 1
+                prev[j] = k
+    if numbered:
+        j = max(range(len(numbered)), key=lambda x: best[x])
+        while j != -1:
+            keep.add(numbered[j][0])
+            j = prev[j]
+    return keep
+
+
+def numbering_is_usable(depths: List[Optional[int]]) -> bool:
+    """Decide whether enough headings are numbered (and at different depths) to trust the numbers."""
+    numbered = [d for d in depths if d is not None]
+    if not depths or len(numbered) < NUMBERING_MIN_COUNT:
+        return False
+    if len(numbered) / len(depths) < NUMBERING_MIN_SHARE:
+        return False
+    return len(set(numbered)) >= 2
+
+
+def assign_levels_from_numbering(doc: DoclingDocument) -> Optional[Dict[str, Any]]:
+    """Set SectionHeaderItem levels from heading numbering when enough headings are numbered.
+
+    Only items Docling already labeled as section headers are looked at (never list items or
+    table rows). A number only counts when it fits the increasing order of the other numbers
+    (see consistent_numbering_indices). Numbered headings get level = numbering depth (1..6).
+    Unnumbered headings among them take the level their (font-based) level maps to on the
+    numbered headings, or, when that font level has no numbered counterpart, the level of the
+    previous heading. Returns a report dict, or None (and changes nothing) when numbering is
+    not usable.
+    """
+    headings = [item for item, _ in doc.iterate_items() if isinstance(item, SectionHeaderItem)]
+    texts = [h.text for h in headings]
+    trusted = consistent_numbering_indices(texts)
+    depths = [heading_number_depth(t) if i in trusted else None for i, t in enumerate(texts)]
+    if not numbering_is_usable(depths):
+        return None
+
+    # Font level (as inferred before) -> most common numbering depth among numbered headings
+    by_font_level: Dict[int, Dict[int, int]] = {}
+    for h, d in zip(headings, depths):
+        if d is not None:
+            counts = by_font_level.setdefault(h.level, {})
+            counts[d] = counts.get(d, 0) + 1
+    font_to_depth = {
+        lvl: sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+        for lvl, counts in by_font_level.items()
+    }
+
+    new_levels: List[int] = []
+    unnumbered_mapped = 0
+    unnumbered_nearest = 0
+    for h, d in zip(headings, depths):
+        if d is not None:
+            new_levels.append(min(d, 6))
+        elif h.level in font_to_depth:
+            new_levels.append(min(font_to_depth[h.level], 6))
+            unnumbered_mapped += 1
+        else:
+            new_levels.append(new_levels[-1] if new_levels else 1)
+            unnumbered_nearest += 1
+    for h, lvl in zip(headings, new_levels):
+        h.level = lvl
+
+    return {
+        "numbered": sum(1 for d in depths if d is not None),
+        "total": len(headings),
+        "unnumbered_font_mapped": unnumbered_mapped,
+        "unnumbered_nearest": unnumbered_nearest,
+    }
+
+
+def heading_level_stats(doc: DoclingDocument) -> Tuple[int, set]:
+    """Return (number of section headings, set of their levels)."""
+    levels = [item.level for item, _ in doc.iterate_items() if isinstance(item, SectionHeaderItem)]
+    return len(levels), set(levels)
+
+
+def is_flat_heading_result(doc: DoclingDocument) -> bool:
+    """True if there are at least FLAT_WARN_MIN_HEADINGS section headings and they all share one level."""
+    count, levels = heading_level_stats(doc)
+    return count >= FLAT_WARN_MIN_HEADINGS and len(levels) == 1
+
+
+def resolve_heading_mode(setting: Any, pdf_path: Path) -> Tuple[str, str]:
+    """Decide how to set heading levels for one PDF.
+
+    Returns (mode, one-line console note). Explicit on/off always wins; "auto" uses the PDF's
+    bookmarks when it has some, otherwise falls back to heading numbering and then font sizes
+    (decided after the headings are known, see _patched_heading_hierarchy_call).
     """
     setting = normalize_headings_setting(setting)
     if setting is False:
-        return True, "Heading levels forced on (--headings or preset)"
+        return HEADING_MODE_FORCED, "Heading levels forced on (--headings or preset)"
     if setting is True:
-        return False, "Heading levels forced off (--no-headings or preset): flat ## headings"
+        return HEADING_MODE_OFF, "Heading levels forced off (--no-headings or preset): flat ## headings"
     if pdf_has_bookmarks(pdf_path):
-        return True, "Bookmarks found: using heading levels"
-    return False, "No bookmarks found: keeping flat ## headings"
+        return HEADING_MODE_BOOKMARKS, "Bookmarks found: using heading levels"
+    return HEADING_MODE_FALLBACK, "No bookmarks found: trying heading numbering, then font sizes"
 
 
 def _patched_heading_hierarchy_call(self, conv_res):
-    """HeadingHierarchyModel.__call__ that honours the per-document heading switch."""
-    if not _heading_inference_active:
+    """HeadingHierarchyModel.__call__ that honours the per-document heading mode."""
+    if _heading_mode == HEADING_MODE_OFF:
         conv_res._pdf_outline = None
         return conv_res.document
-    return _original_heading_hierarchy_call(self, conv_res)
+    if _heading_mode != HEADING_MODE_FALLBACK:
+        return _original_heading_hierarchy_call(self, conv_res)
+
+    # No bookmarks: run Docling's font-style inference only (its bookmark and numbering signals
+    # off), then let our numbering rule override the levels if enough headings are numbered.
+    saved_options = self.options
+    self.options = saved_options.model_copy(update={"use_bookmarks": False, "use_numbering": False})
+    try:
+        document = _original_heading_hierarchy_call(self, conv_res)
+    finally:
+        self.options = saved_options
+    report = assign_levels_from_numbering(document)
+    if report is not None:
+        _heading_report.update(method="numbering", **report)
+    else:
+        _heading_report.update(method="font")
+    return document
 
 
 _original_heading_hierarchy_call = None
@@ -1074,9 +1237,43 @@ def install_heading_mode_switch() -> None:
         HeadingHierarchyModel.__call__ = _patched_heading_hierarchy_call
 
 
-def set_heading_inference_active(active: bool) -> None:
-    global _heading_inference_active
-    _heading_inference_active = active
+def set_heading_mode(mode: str) -> None:
+    """Set the heading mode for the next conversion and clear the previous report."""
+    global _heading_mode
+    _heading_mode = mode
+    _heading_report.clear()
+
+
+def describe_heading_result(doc: DoclingDocument, mode: str) -> Tuple[bool, List[str]]:
+    """Decide how to write the headings and which console notes to print after conversion.
+
+    Returns (write_true_levels, notes). In auto modes a flat result (all headings on one level)
+    is written as flat ## headings and comes with a warning that suggests the explicit flags.
+    """
+    notes: List[str] = []
+    if mode == HEADING_MODE_OFF:
+        return False, notes
+    if mode == HEADING_MODE_FORCED:
+        return True, notes
+
+    if mode == HEADING_MODE_FALLBACK:
+        if _heading_report.get("method") == "numbering":
+            notes.append(
+                f"Heading numbering found ({_heading_report['numbered']} of {_heading_report['total']} "
+                "headings numbered): using heading levels from numbers"
+            )
+        else:
+            notes.append("No usable heading numbering: using font-size heading levels")
+
+    if is_flat_heading_result(doc):
+        count, _ = heading_level_stats(doc)
+        notes.append(
+            f"⚠️  Heading levels came out flat ({count} headings, all on one level), so flat ## headings are "
+            "written. Try --headings to force Docling's full inference (bookmarks, numbering, font styles), "
+            "or --no-headings to keep flat ## headings and silence this warning."
+        )
+        return False, notes
+    return True, notes
 
 
 # ---------------------------------------------------------------------------
@@ -1241,16 +1438,17 @@ def convert_single_pdf(
 
     pipeline_label = get_pipeline_label(args.pipeline)
 
-    use_heading_levels, heading_note = resolve_heading_mode(
+    heading_mode, heading_note = resolve_heading_mode(
         getattr(args, "no_headings", HEADINGS_AUTO), pdf_path
     )
-    set_heading_inference_active(use_heading_levels)
+    set_heading_mode(heading_mode)
     print(f"  🔖 {heading_note}")
 
     try:
         with LiveActivityStatus(f"Converting with {pipeline_label} (Neural Layout & Tables)..."):
             result = converter.convert(str(pdf_path), page_range=page_range)
             doc = result.document
+            use_heading_levels, heading_notes = describe_heading_result(doc, heading_mode)
 
             if not use_heading_levels:
                 # Flat ## headings (Docling's own Markdown export, as in 1.3.x)
@@ -1267,6 +1465,9 @@ def convert_single_pdf(
                     artifacts_dir=temp_raw_assets,
                     image_mode=ImageRefMode.REFERENCED if not args.no_images else ImageRefMode.PLACEHOLDER,
                 )
+
+        for note in heading_notes:
+            print(f"  🔖 {note}")
 
         img_count = 0
         if not args.no_images:
@@ -1350,8 +1551,8 @@ def main():
     # Tables & Structure
     parser.add_argument("--table-mode", choices=["accurate", "fast", "none"], default="accurate", help="Table structure mode")
     parser.add_argument("--table-images", action="store_true", help="Save visual snapshot images of tables")
-    parser.add_argument("--headings", dest="no_headings", action="store_const", const=False, default=argparse.SUPPRESS, help="Force Docling's heading hierarchy inference on, with headings written at Docling's true level (#, ##, ###, ...). Overrides bookmark auto-detection")
-    parser.add_argument("--no-headings", dest="no_headings", action="store_const", const=True, default=HEADINGS_AUTO, help="Force heading hierarchy inference off (flat ## headings). Overrides bookmark auto-detection. Without either flag, heading levels are automatic: on when the PDF has bookmarks, off otherwise")
+    parser.add_argument("--headings", dest="no_headings", action="store_const", const=False, default=argparse.SUPPRESS, help="Force Docling's heading hierarchy inference on, with headings written at Docling's true level (#, ##, ###, ...). Overrides the automatic heading-level detection")
+    parser.add_argument("--no-headings", dest="no_headings", action="store_const", const=True, default=HEADINGS_AUTO, help="Force heading hierarchy inference off (flat ## headings). Overrides the automatic heading-level detection. Without either flag, heading levels are automatic: PDF bookmarks first, then heading numbering (3, 3.2, 3.2.1), then font sizes; a console warning appears if the result is still flat")
 
     # Performance
     parser.add_argument("--device", choices=["auto", "mps", "cpu", "cuda"], default="auto", help="Compute accelerator device")

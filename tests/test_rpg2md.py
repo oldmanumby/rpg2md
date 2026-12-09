@@ -372,20 +372,21 @@ Here is another image:
             shutil.rmtree(temp_dir)
 
     def test_heading_mode_auto_detection(self):
-        """Auto uses heading levels only when the PDF has bookmarks; explicit on/off wins."""
+        """Auto picks bookmarks or the numbering/font fallback; explicit on/off wins."""
         typst = rpg2md.BASE_DIR / ".notes" / "roundtrip" / "roundtrip_sample.pdf"
         nobm = rpg2md.BASE_DIR / ".notes" / "roundtrip" / "roundtrip_sample_nobookmarks.pdf"
         shadow = rpg2md.BASE_DIR / ".notes" / "heading_fix" / "in" / "compare_sample.pdf"
 
         with mock.patch.object(rpg2md, "pdf_has_bookmarks", side_effect=lambda p: p == "bookmarked") as bm:
             self.assertEqual(rpg2md.resolve_heading_mode("auto", "bookmarked"),
-                             (True, "Bookmarks found: using heading levels"))
-            self.assertEqual(rpg2md.resolve_heading_mode("auto", "plain"),
-                             (False, "No bookmarks found: keeping flat ## headings"))
+                             ("bookmarks", "Bookmarks found: using heading levels"))
+            mode, note = rpg2md.resolve_heading_mode("auto", "plain")
+            self.assertEqual(mode, "fallback")
+            self.assertTrue(note.startswith("No bookmarks found"))
             # Explicit settings never look at bookmarks
             bm.reset_mock()
-            self.assertTrue(rpg2md.resolve_heading_mode(False, "plain")[0])    # --headings
-            self.assertFalse(rpg2md.resolve_heading_mode(True, "bookmarked")[0])  # --no-headings
+            self.assertEqual(rpg2md.resolve_heading_mode(False, "plain")[0], "forced")    # --headings
+            self.assertEqual(rpg2md.resolve_heading_mode(True, "bookmarked")[0], "off")   # --no-headings
             bm.assert_not_called()
 
         # Real PDFs (skipped when the gitignored .notes samples are absent)
@@ -394,6 +395,161 @@ Here is another image:
             self.assertFalse(rpg2md.pdf_has_bookmarks(nobm))
             self.assertFalse(rpg2md.pdf_has_bookmarks(shadow))
         self.assertFalse(rpg2md.pdf_has_bookmarks(Path("/nonexistent/file.pdf")))
+
+    def test_heading_number_depth(self):
+        """Section numbers give a depth; years, dice, dates and lower-case continuations do not."""
+        depth = rpg2md.heading_number_depth
+        self.assertEqual(depth("3 Combat"), 1)
+        self.assertEqual(depth("3. Combat"), 1)
+        self.assertEqual(depth("3.2 Initiative"), 2)
+        self.assertEqual(depth("3.2.1 Surprise"), 3)
+        self.assertEqual(depth("10.4.1.2 Deep Section"), 4)
+        self.assertEqual(depth("Chapter 3: The Road"), 1)
+        self.assertEqual(depth("Appendix A"), 1)
+        self.assertEqual(depth("Appendix B.2 Tables"), 2)
+        for text in ["Combat", "2024 Rules Update", "1d6 Damage", "12.05.2024 Release", "10 ft. radius",
+                     "3 hit points", "1234 Main Street", "Chaptered Lists", "Appendices"]:
+            self.assertIsNone(depth(text), text)
+
+    def test_numbering_threshold(self):
+        """Numbering needs >= 5 numbered headings, >= 60% share, and at least two depths."""
+        usable = rpg2md.numbering_is_usable
+        self.assertTrue(usable([1, 2, 2, 1, 2]))
+        self.assertTrue(usable([1, 2, 2, 1, 2, None, None]))        # 5/7 = 71%
+        self.assertFalse(usable([1, 2, 2, 1]))                      # too few
+        self.assertFalse(usable([1, 2, 2, 1, 2, None, None, None, None]))  # 5/9 = 56%
+        self.assertFalse(usable([1, 1, 1, 1, 1, 1]))                # one depth: looks like a numbered list
+        self.assertFalse(usable([None, None, None]))
+        self.assertFalse(usable([]))
+
+    @staticmethod
+    def _heading_doc(entries):
+        """Build a DoclingDocument from (kind, text, level) entries."""
+        from docling_core.types.doc.document import DoclingDocument
+        from docling_core.types.doc import DocItemLabel
+
+        doc = DoclingDocument(name="numbering")
+        parent = None
+        for kind, text, level in entries:
+            if kind == "heading":
+                doc.add_heading(text=text, level=level)
+            elif kind == "list":
+                group = doc.add_list_group()
+                doc.add_list_item(text=text, parent=group, enumerated=True, marker=text.split()[0])
+            elif kind == "text":
+                doc.add_text(label=DocItemLabel.TEXT, text=text)
+        return doc
+
+    @staticmethod
+    def _levels(doc):
+        return [(i.text, i.level) for i, _ in doc.iterate_items() if isinstance(i, rpg2md.SectionHeaderItem)]
+
+    def test_assign_levels_from_numbering(self):
+        """Numbered headings take their level from the number's depth; font levels are replaced."""
+        doc = self._heading_doc([
+            ("heading", "1 Introduction", 2),
+            ("heading", "1.1 Scope", 3),
+            ("heading", "1.2 Goals", 3),
+            ("heading", "2 Rules", 2),
+            ("heading", "2.1 Combat", 3),
+            ("heading", "2.1.1 Initiative", 4),
+        ])
+        report = rpg2md.assign_levels_from_numbering(doc)
+        self.assertEqual(report["numbered"], 6)
+        self.assertEqual([lvl for _, lvl in self._levels(doc)], [1, 2, 2, 1, 2, 3])
+
+    def test_numbering_mixed_headings(self):
+        """Unnumbered headings follow the font level of numbered ones, else the previous heading."""
+        doc = self._heading_doc([
+            ("heading", "Preface", 2),                 # unnumbered, font level 2 -> depth 1
+            ("heading", "1 Introduction", 2),
+            ("heading", "1.1 Scope", 3),
+            ("heading", "Sidebar Title", 3),           # unnumbered, font level 3 -> depth 2
+            ("heading", "1.2 Goals", 3),
+            ("heading", "2 Rules", 2),
+            ("heading", "2.1 Combat", 3),
+            ("heading", "Odd Heading", 5),             # unnumbered, unknown font level -> previous level
+        ])
+        report = rpg2md.assign_levels_from_numbering(doc)
+        self.assertEqual(report["numbered"], 5)
+        self.assertEqual(report["unnumbered_font_mapped"], 2)
+        self.assertEqual(report["unnumbered_nearest"], 1)
+        self.assertEqual([lvl for _, lvl in self._levels(doc)], [1, 1, 2, 2, 2, 1, 2, 2])
+
+    def test_numbering_ignores_lists_and_restarting_numbers(self):
+        """List items are never promoted, and a mislabeled numbered list falls out of document order."""
+        doc = self._heading_doc([
+            ("heading", "1 Introduction", 2),
+            ("heading", "1.1 Scope", 3),
+            ("list", "1. Pick a class", 0),
+            ("list", "2. Roll stats", 0),
+            ("heading", "2 Rules", 2),
+            ("heading", "2.1 Combat", 3),
+            ("heading", "2.2 Magic", 3),
+            ("heading", "1 Old Quay", 4),               # restarts at 1: a numbered list mislabeled as headings
+            ("heading", "2 Lantern Quarter", 4),
+            ("heading", "3 Treasure", 2),
+            ("heading", "3.1 Gold", 3),
+        ])
+        report = rpg2md.assign_levels_from_numbering(doc)
+        levels = dict(self._levels(doc))
+        self.assertEqual(report["numbered"], 7)
+        self.assertEqual(levels["1 Introduction"], 1)
+        self.assertEqual(levels["2.2 Magic"], 2)
+        self.assertEqual(levels["3.1 Gold"], 2)
+        # The restarting list is not trusted: it keeps the nearest level instead of becoming depth 1
+        for text in ["1 Old Quay", "2 Lantern Quarter"]:
+            self.assertEqual(levels[text], 2, text)
+        # List items stay list items and are not counted as headings
+        from docling_core.types.doc.document import ListItem
+        self.assertEqual(len([i for i, _ in doc.iterate_items() if isinstance(i, ListItem)]), 2)
+        self.assertEqual(len(self._levels(doc)), 9)
+
+    def test_numbering_not_applied_when_too_sparse(self):
+        """A few numbered headings in an unnumbered document leave the font levels untouched."""
+        doc = self._heading_doc([
+            ("heading", "1 Overview", 2), ("heading", "Heroes", 2), ("heading", "Villains", 2),
+            ("heading", "Gear", 3), ("heading", "1.1 Swords", 3), ("heading", "Magic", 2),
+            ("heading", "Monsters", 2), ("heading", "Maps", 3),
+        ])
+        before = self._levels(doc)
+        self.assertIsNone(rpg2md.assign_levels_from_numbering(doc))
+        self.assertEqual(self._levels(doc), before)
+
+    def test_flat_heading_detection_and_warning(self):
+        """Five or more headings on one level are flat; auto mode warns and writes flat ## headings."""
+        flat = self._heading_doc([("heading", f"Section {n}", 1) for n in range(6)])
+        few = self._heading_doc([("heading", f"Section {n}", 1) for n in range(3)])
+        varied = self._heading_doc([("heading", f"Section {n}", 1 + n % 2) for n in range(6)])
+        self.assertTrue(rpg2md.is_flat_heading_result(flat))
+        self.assertFalse(rpg2md.is_flat_heading_result(few))
+        self.assertFalse(rpg2md.is_flat_heading_result(varied))
+
+        rpg2md.set_heading_mode("bookmarks")
+        use_levels, notes = rpg2md.describe_heading_result(flat, "bookmarks")
+        self.assertFalse(use_levels)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("flat", notes[0])
+        self.assertIn("--headings", notes[0])
+        self.assertIn("--no-headings", notes[0])
+        self.assertEqual(rpg2md.describe_heading_result(varied, "bookmarks"), (True, []))
+        # Explicit flags never warn and never change the output style
+        self.assertEqual(rpg2md.describe_heading_result(flat, "forced"), (True, []))
+        self.assertEqual(rpg2md.describe_heading_result(flat, "off"), (False, []))
+
+    def test_fallback_method_notes(self):
+        """The fallback mode reports whether numbering or font sizes decided the levels."""
+        varied = self._heading_doc([("heading", f"Section {n}", 1 + n % 2) for n in range(6)])
+        rpg2md.set_heading_mode("fallback")
+        rpg2md._heading_report.update(method="numbering", numbered=5, total=6)
+        _, notes = rpg2md.describe_heading_result(varied, "fallback")
+        self.assertEqual(notes, ["Heading numbering found (5 of 6 headings numbered): using heading levels from numbers"])
+        rpg2md._heading_report.clear()
+        rpg2md._heading_report.update(method="font")
+        _, notes = rpg2md.describe_heading_result(varied, "fallback")
+        self.assertEqual(notes, ["No usable heading numbering: using font-size heading levels"])
+        rpg2md.set_heading_mode("off")
+
 
     def test_cleanup_markdown_text(self):
         """Decode leaked HTML entities and drop soft hyphens, but not in code or table pipes."""
