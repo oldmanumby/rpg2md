@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Import functions to test from rpg2md
 import rpg2md
@@ -132,6 +133,80 @@ class TestRPG2MDHelpers(unittest.TestCase):
             self.assertEqual(parsed.pipeline, "granite")
         finally:
             shutil.rmtree(temp_dir)
+
+    def test_pipeline_labels(self):
+        self.assertEqual(rpg2md.get_pipeline_label("modular"), "Modular Pipeline")
+        self.assertEqual(rpg2md.get_pipeline_label("granite"), "IBM Granite Docling VLM (258M)")
+        self.assertEqual(rpg2md.get_pipeline_label("vlm"), "IBM Granite Docling VLM (258M)")
+        self.assertEqual(rpg2md.get_pipeline_label("granite-v2"), "IBM Granite Docling v2 VLM (500M)")
+        self.assertIn("granite-v2", rpg2md.VLM_PIPELINES)
+        self.assertNotIn("modular", rpg2md.VLM_PIPELINES)
+
+    def test_vintage_scans_v2_preset(self):
+        preset_file = rpg2md.get_presets_dir() / "vintage_scans_v2.json"
+        self.assertTrue(preset_file.exists())
+        loaded = rpg2md.load_preset_file(preset_file, argparse.Namespace())
+        self.assertEqual(loaded.pipeline, "granite-v2")
+        self.assertEqual(loaded.naming_scheme, "heading")
+        # The original 258M preset must stay on the existing Granite pipeline
+        original = rpg2md.load_preset_file(rpg2md.get_presets_dir() / "vintage_scans.json", argparse.Namespace())
+        self.assertEqual(original.pipeline, "granite")
+
+    def test_ensure_models_ready_granite_v2(self):
+        args = argparse.Namespace(pipeline="granite-v2", no_images=False, vlm="none", ocr="none")
+        with mock.patch.object(rpg2md, "prefetch_hf_model") as prefetch:
+            rpg2md.ensure_models_ready(args)
+        repos = [c.args[0] for c in prefetch.call_args_list]
+        self.assertEqual(repos, ["ibm-granite/granite-docling-v2-500m"])
+
+    def test_ensure_models_ready_granite_258m_prefers_mlx_weights(self):
+        args = argparse.Namespace(pipeline="granite", device="auto", no_images=False, vlm="none", ocr="none")
+        with mock.patch.object(rpg2md, "is_mlx_available", return_value=True), \
+                mock.patch.object(rpg2md, "prefetch_hf_model") as prefetch:
+            rpg2md.ensure_models_ready(args)
+        self.assertEqual([c.args[0] for c in prefetch.call_args_list], ["ibm-granite/granite-docling-258M-mlx"])
+
+        with mock.patch.object(rpg2md, "is_mlx_available", return_value=False), \
+                mock.patch.object(rpg2md, "prefetch_hf_model") as prefetch:
+            rpg2md.ensure_models_ready(args)
+        self.assertEqual([c.args[0] for c in prefetch.call_args_list], ["ibm-granite/granite-docling-258M"])
+
+    def test_build_converter_granite_v2_engine(self):
+        from docling.datamodel.base_models import InputFormat
+        args = argparse.Namespace(pipeline="granite-v2", device="auto", threads=4, no_images=False, scale=2.0)
+
+        def vlm_options_for(mlx_available):
+            with mock.patch.object(rpg2md, "is_mlx_available", return_value=mlx_available):
+                converter = rpg2md.build_converter(args)
+            return converter.format_to_options[InputFormat.PDF].pipeline_options.vlm_options
+
+        mlx_opts = vlm_options_for(True)
+        self.assertEqual(mlx_opts.engine_options.engine_type.value, "mlx")
+        self.assertEqual(mlx_opts.model_spec.default_repo_id, "ibm-granite/granite-docling-v2-500m")
+
+        # Falls back to Transformers when MLX is unavailable
+        fallback_opts = vlm_options_for(False)
+        self.assertEqual(fallback_opts.engine_options.engine_type.value, "transformers")
+
+        # Explicit CPU never selects MLX
+        args.device = "cpu"
+        with mock.patch.object(rpg2md, "is_mlx_available", return_value=True):
+            cpu_opts = rpg2md.build_converter(args).format_to_options[InputFormat.PDF].pipeline_options.vlm_options
+        self.assertEqual(cpu_opts.engine_options.engine_type.value, "transformers")
+
+    def test_build_converter_force_ocr_mode(self):
+        from docling.datamodel.base_models import InputFormat
+        from docling.datamodel.pipeline_options import OcrMode
+        args = argparse.Namespace(
+            pipeline="modular", device="cpu", threads=4, no_images=True, scale=1.0, vlm="none",
+            vlm_words=5, ocr="docling", ocr_scale=2.0, force_ocr=True, table_mode="fast",
+            table_images=False, no_headings=False,
+        )
+        opts = rpg2md.build_converter(args).format_to_options[InputFormat.PDF].pipeline_options
+        self.assertEqual(opts.ocr_options.mode, OcrMode.FULL_PAGE)
+        args.force_ocr = False
+        opts = rpg2md.build_converter(args).format_to_options[InputFormat.PDF].pipeline_options
+        self.assertEqual(opts.ocr_options.mode, OcrMode.DEFAULT)
 
     def test_postprocess_assets_and_links(self):
         temp_dir = Path(tempfile.mkdtemp())

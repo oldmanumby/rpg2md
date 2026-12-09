@@ -5,6 +5,20 @@ All notable changes to the RPG2MD project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-08
+
+### Added
+- Added **Granite Docling v2 500M** as a new, additive pipeline choice (`--pipeline granite-v2`, wizard option `[3] VLM Passover v2`), built on Docling's `granite_docling_v2_500m` preset (DocLang output). Runs on **MLX** on Apple Silicon (`--device auto`/`mps` with `mlx-vlm` installed) and falls back to Transformers otherwise. The existing Granite Docling 258M (`granite` / `vlm`) option is unchanged.
+- Added the `vintage_scans_v2` preset (`presets/vintage_scans_v2.json`) next to `vintage_scans`.
+- Added model preflight and `--download-models` support for `ibm-granite/granite-docling-v2-500m` (~1.2 GB), plus the `ibm-granite/granite-docling-258M-mlx` weights (~0.6 GB) used by the 258M pipeline when MLX is available.
+- Added README sections for Granite Docling v2 and Apple Silicon MLX notes (requirements, engine selection, model sizes, reference timing) and a new **FAQ** section ("Docling is powerful on its own. What does RPG2MD add?").
+- Added unit tests for pipeline labels, the `vintage_scans_v2` preset, v2 model preflight, MLX/Transformers engine selection, and the OCR mode mapping.
+
+### Changed
+- Upgraded the Docling stack to `docling[vlm,rapidocr]>=2.157.0` (the `rapidocr` extra adds `onnxruntime`, which Docling's default RapidOCR engine now needs; docling-core 2.110, docling-ibm-models 4.0.5, docling-parse 7.29) with `mlx-vlm>=0.8.1` and `transformers>=5.23.0,<6` in `requirements.txt`; `mlx-vlm` is no longer an optional, commented-out line. Docling's reading-order, heading-hierarchy and Markdown serializer updates can shift heading depth (`##` vs `#####`) and whitespace in output compared with 1.3.x; image naming by preceding heading still works.
+- MLX detection now requires both `mlx` and `mlx-vlm` to be importable (previously only `mlx.core`).
+- Replaced the deprecated Docling `force_full_page_ocr` option with `mode=OcrMode.FULL_PAGE` (otherwise `OcrMode.DEFAULT`) for all OCR engines.
+
 ## [1.3.5] - 2026-08-27
 
 ### Added

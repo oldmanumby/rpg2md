@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 rpg2md.py - RPG PDF to GitHub-Flavored Markdown Converter
-Powered by Docling v2, IBM Granite Docling VLM, Apple Vision, and Local VLMs.
+Powered by Docling v2, IBM Granite Docling VLM (258M and v2 500M), Apple Vision, and Local VLMs.
 
 Converts tabletop RPG PDFs in `_input/` to clean Markdown in `_output/<DocName>/`,
 extracting high-res images into `_output/<DocName>/_assets/` with AI alt-text.
@@ -31,7 +31,7 @@ import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-__version__ = "1.3.5"
+__version__ = "1.4.0"
 
 # Base directory anchoring (resolves reliably regardless of current working directory)
 BASE_DIR = Path(__file__).resolve().parent
@@ -53,13 +53,16 @@ from docling.datamodel.pipeline_options import (
     EasyOcrOptions,
     HeadingHierarchyOptions,
     OcrMacOptions,
+    OcrMode,
     PdfPipelineOptions,
     RapidOcrOptions,
     TableFormerMode,
     TableStructureOptions,
     TesseractOcrOptions,
+    VlmConvertOptions,
     VlmPipelineOptions,
 )
+from docling.datamodel.vlm_engine_options import MlxVlmEngineOptions, TransformersVlmEngineOptions
 from docling.document_converter import DocumentConverter, PdfFormatOption
 from docling.pipeline.standard_pdf_pipeline import StandardPdfPipeline
 from docling.pipeline.vlm_pipeline import VlmPipeline
@@ -74,6 +77,32 @@ def get_optimal_threads() -> int:
     """Detect available CPU cores and calculate optimal worker threads."""
     cores = os.cpu_count() or 4
     return max(1, cores - 2) if cores > 4 else cores
+
+
+# Pipelines that run an end-to-end Granite Docling VLM ("vlm" is an alias of "granite")
+VLM_PIPELINES = ("vlm", "granite", "granite-v2")
+GRANITE_V2_REPO = "ibm-granite/granite-docling-v2-500m"
+
+
+def get_pipeline_label(pipeline: str) -> str:
+    """Human-readable label for the selected pipeline engine."""
+    if pipeline == "granite-v2":
+        return "IBM Granite Docling v2 VLM (500M)"
+    if pipeline in ("vlm", "granite"):
+        return "IBM Granite Docling VLM (258M)"
+    return "Modular Pipeline"
+
+
+def is_mlx_available() -> bool:
+    """True when MLX and mlx-vlm (>=0.8.1 for Granite Docling v2) can be imported (Apple Silicon only)."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        import mlx.core  # noqa: F401
+        import mlx_vlm  # noqa: F401
+        return True
+    except ImportError:
+        return False
 
 
 def get_pdf_page_count(pdf_path: Path) -> int:
@@ -149,7 +178,12 @@ def ensure_models_ready(args: argparse.Namespace):
     """Preflight check for built-in models selected in the active configuration."""
     # 1. Granite Docling VLM
     if getattr(args, "pipeline", "modular") in ("vlm", "granite"):
-        prefetch_hf_model("ibm-granite/granite-docling-258M", "IBM Granite Docling (258M VLM)", 512)
+        if getattr(args, "device", "auto") in ("mps", "auto") and is_mlx_available():
+            prefetch_hf_model("ibm-granite/granite-docling-258M-mlx", "IBM Granite Docling (258M MLX)", 631)
+        else:
+            prefetch_hf_model("ibm-granite/granite-docling-258M", "IBM Granite Docling (258M VLM)", 512)
+    elif getattr(args, "pipeline", "modular") == "granite-v2":
+        prefetch_hf_model(GRANITE_V2_REPO, "IBM Granite Docling v2 (500M VLM)", 1180)
 
     # 2. SmolVLM-256M Alt-Text (Modular pipeline only)
     if getattr(args, "pipeline", "modular") == "modular" and not getattr(args, "no_images", False) and getattr(args, "vlm", "smolvlm") == "smolvlm":
@@ -166,6 +200,9 @@ def download_all_builtin_models():
     print("          RPG2MD - Pre-downloading Built-in AI Models         ")
     print("=" * 60)
     prefetch_hf_model("ibm-granite/granite-docling-258M", "IBM Granite Docling (258M VLM)", 512)
+    if is_mlx_available():
+        prefetch_hf_model("ibm-granite/granite-docling-258M-mlx", "IBM Granite Docling (258M MLX)", 631)
+    prefetch_hf_model(GRANITE_V2_REPO, "IBM Granite Docling v2 (500M VLM)", 1180)
     prefetch_hf_model("HuggingFaceTB/SmolVLM-256M-Instruct", "SmolVLM-256M", 550)
     prefetch_hf_model("docling-project/docling-layout-heron", "Docling Layout Heron", 150)
     prefetch_easyocr()
@@ -475,19 +512,19 @@ def query_local_vlm(image_path: Path, url: str, model: str, max_words: int = 5) 
 # ---------------------------------------------------------------------------
 
 def build_converter(args: argparse.Namespace) -> DocumentConverter:
-    """Construct DocumentConverter with either Modular Pipeline or Granite Docling VLM."""
-    if args.pipeline in ("vlm", "granite"):
+    """Construct DocumentConverter with either Modular Pipeline or Granite Docling VLM (258M or v2 500M)."""
+    if args.pipeline in VLM_PIPELINES:
         vlm_opts = VlmPipelineOptions()
 
-        use_mlx = False
-        if args.device in ("mps", "auto") and sys.platform == "darwin":
-            try:
-                import mlx.core
-                use_mlx = True
-            except ImportError:
-                use_mlx = False
+        use_mlx = args.device in ("mps", "auto") and is_mlx_available()
 
-        if use_mlx:
+        if args.pipeline == "granite-v2":
+            # Granite Docling v2 500M (DocLang) via Docling's preset; MLX on Apple Silicon, Transformers otherwise
+            vlm_opts.vlm_options = VlmConvertOptions.from_preset(
+                "granite_docling_v2_500m",
+                engine_options=MlxVlmEngineOptions() if use_mlx else TransformersVlmEngineOptions(),
+            )
+        elif use_mlx:
             vlm_opts.vlm_options = vlm_model_specs.GRANITEDOCLING_MLX
         else:
             vlm_opts.vlm_options = vlm_model_specs.GRANITEDOCLING_TRANSFORMERS
@@ -527,26 +564,26 @@ def build_converter(args: argparse.Namespace) -> DocumentConverter:
         opts.do_ocr = True
         opts.ocr_options = RapidOcrOptions(
             scale=args.ocr_scale,
-            force_full_page_ocr=args.force_ocr
+            mode=OcrMode.FULL_PAGE if args.force_ocr else OcrMode.DEFAULT
         )
     elif args.ocr == "apple":
         opts.do_ocr = True
         opts.ocr_options = OcrMacOptions(
             scale=args.ocr_scale,
-            force_full_page_ocr=args.force_ocr
+            mode=OcrMode.FULL_PAGE if args.force_ocr else OcrMode.DEFAULT
         )
     elif args.ocr == "easyocr":
         opts.do_ocr = True
         opts.ocr_options = EasyOcrOptions(
             lang=["en"],
             scale=args.ocr_scale,
-            force_full_page_ocr=args.force_ocr
+            mode=OcrMode.FULL_PAGE if args.force_ocr else OcrMode.DEFAULT
         )
     elif args.ocr == "tesseract":
         opts.do_ocr = True
         opts.ocr_options = TesseractOcrOptions(
             lang=["eng"],
-            force_full_page_ocr=args.force_ocr
+            mode=OcrMode.FULL_PAGE if args.force_ocr else OcrMode.DEFAULT
         )
 
     if args.table_mode == "none":
@@ -632,12 +669,13 @@ def run_interactive_wizard(args: argparse.Namespace) -> argparse.Namespace:
         "Select Pipeline Engine:",
         [
             "Modular Pipeline (Fastest vector text + OCR; best for modern PDFs)",
-            "VLM Passover (End-to-end neural vision; best for complex/legacy/scans)"
+            "VLM Passover (End-to-end neural vision; best for complex/legacy/scans)",
+            "VLM Passover v2 (Granite Docling v2 500M; higher accuracy, MLX on Apple Silicon)"
         ],
         default_idx=1,
         prompt_label="Choice [DEFAULT=1]: "
     )
-    args.pipeline = "modular" if pipeline_choice == 1 else "granite"
+    args.pipeline = {1: "modular", 2: "granite", 3: "granite-v2"}[pipeline_choice]
 
     # 3. Image Resolution Scale
     scale_choice = prompt_choice_custom(
@@ -972,7 +1010,7 @@ def convert_single_pdf(
         print(f"  ❌ Error parsing page range: {e}", file=sys.stderr)
         return False
 
-    pipeline_label = "IBM Granite Docling VLM (258M)" if args.pipeline in ("vlm", "granite") else "Modular Pipeline"
+    pipeline_label = get_pipeline_label(args.pipeline)
 
     try:
         with LiveActivityStatus(f"Converting with {pipeline_label} (Neural Layout & Tables)..."):
@@ -1038,7 +1076,7 @@ def main():
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing .md files and asset folders")
 
     # Pipeline Engine
-    parser.add_argument("--pipeline", choices=["modular", "granite", "vlm"], default="modular", help="Conversion pipeline engine")
+    parser.add_argument("--pipeline", choices=["modular", "granite", "granite-v2", "vlm"], default="modular", help="Conversion pipeline engine")
 
     # Image & Asset Settings
     parser.add_argument("--scale", type=float, default=3.0, help="Image extraction resolution scale (3.0 = High-Res)")
@@ -1131,7 +1169,7 @@ def main():
             continue
 
         range_display = args.pages if args.pages else "All Pages"
-        pipeline_label = "IBM Granite Docling VLM (258M)" if args.pipeline in ("vlm", "granite") else "Modular Pipeline"
+        pipeline_label = get_pipeline_label(args.pipeline)
 
         print("=" * 60)
         print(f"      RPG2MD v{__version__} - PDF to Markdown Batch Converter     ")

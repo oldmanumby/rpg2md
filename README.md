@@ -3,17 +3,17 @@
 ![Rules reForged Logo](Rules-reForged.png)
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Docling v2](https://img.shields.io/badge/Docling-v2.120%2B-green.svg)](https://github.com/docling-project/docling)
+[![Docling v2](https://img.shields.io/badge/Docling-v2.157%2B-green.svg)](https://github.com/docling-project/docling)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform: macOS / Linux / Windows](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)]()
 
 **RPG2MD** is an automated conversion tool built to transform tabletop roleplaying game (TTRPG) rulebooks, adventure modules, and supplements into clean, structured **GitHub-flavored Markdown**.
 
-Powered by **Docling v2** and **IBM Granite Docling (258M VLM)**, it solves the most common PDF conversion hurdles in tabletop gaming books:
+Powered by **Docling v2** and **IBM Granite Docling (258M VLM and v2 500M VLM)**, it solves the most common PDF conversion hurdles in tabletop gaming books:
 - **Self-Contained Book Folders**: Every converted PDF generates its own dedicated project folder (`_output/<DocName>/`) with `_assets/` and `<DocName>.md` for 100% portability (ideal for Obsidian, Zed, static site generators, and web publishing).
-- **Dual Pipeline Architecture**: Choose between the blazing-fast **Modular Pipeline** (for modern digital rulebooks) or the end-to-end **VLM Passover** via IBM Granite Docling 258M (for tricky scans, warped pages, and complex visual sidebars).
+- **Dual Pipeline Architecture**: Choose between the blazing-fast **Modular Pipeline** (for modern digital rulebooks) or the end-to-end **VLM Passover** via IBM Granite Docling (for tricky scans, warped pages, and complex visual sidebars). VLM Passover offers two models: the original **Granite Docling 258M** and the newer, more accurate **Granite Docling v2 500M** (runs on Apple Silicon via MLX).
 - **Preset Management System**: Save your customized wizard settings as named `.json` presets in `./presets/` and recall them instantly via wizard or CLI flag.
-- **Automated Model Preflight**: Built-in models (**Granite Docling 258M**, **SmolVLM**, **EasyOCR**) are automatically verified in `~/.cache/huggingface/hub/` and downloaded on-demand with visual status rather than pausing silently.
+- **Automated Model Preflight**: Built-in models (**Granite Docling 258M**, **Granite Docling v2 500M**, **SmolVLM**, **EasyOCR**) are automatically verified in `~/.cache/huggingface/hub/` and downloaded on-demand with visual status rather than pausing silently.
 - **Multi-Column Layout Preservation**: Accurately tracks reading flow across 2-column and 3-column layouts without jumping across gutters.
 - **Dynamic Image Naming**: Automatically names extracted images sequentially (`img_001.png`), with custom prefixes (`dnd5e_001.png`), or based on the **preceding section heading** (`combat_rules_001.png`, `ancient_red_dragon_001.png`).
 - **AI-Powered Image Descriptions (Alt-Text)**: Automatically generates concise 5-word Markdown image alt-text using built-in local models (**SmolVLM-256M**) or local Vision LLM endpoints (**Qwen2.5-VL**, **DeepSeek-OCR-2**).
@@ -34,7 +34,8 @@ rpg2md/
 │       └── <DocName>.md      # Converted Markdown document
 ├── presets/                  # Saved conversion presets (*.json)
 │   ├── digital_rulebook.json
-│   └── vintage_scans.json
+│   ├── vintage_scans.json
+│   └── vintage_scans_v2.json
 ├── tests/                    # Automated unit tests
 │   └── test_rpg2md.py
 ├── .venv/                    # Virtual environment
@@ -54,11 +55,11 @@ rpg2md/
 - Git installed on your system.
 
 > [!NOTE]
-> `pip install -r requirements.txt` installs everything needed for all conversion modes, including the OCR engines. Be aware that **EasyOCR pulls in PyTorch (~2 GB)** even if you never use OCR. If you only need digital-text PDFs and want a lighter install, you can skip it by installing Docling alone:
+> `pip install -r requirements.txt` installs everything needed for all conversion modes, including the OCR engines and the Granite Docling VLM stack (`docling[vlm,rapidocr]`, `transformers>=5.23`, and `mlx-vlm` on Apple Silicon). Be aware that **EasyOCR pulls in PyTorch (~2 GB)** even if you never use OCR. If you only need digital-text PDFs and want a lighter install, you can skip it by installing Docling alone:
 > ```bash
-> pip install "docling>=2.120.0"
+> pip install "docling>=2.157.0"
 > ```
-> Optional extras: **Tesseract OCR** requires the [Tesseract engine](https://github.com/tesseract-ocr/tesseract) installed at the system level (e.g. `brew install tesseract` on macOS or `apt install tesseract-ocr` on Debian/Ubuntu); **Apple Silicon MLX acceleration** can be added afterwards with `pip install mlx-vlm`.
+> Optional extras: **Tesseract OCR** requires the [Tesseract engine](https://github.com/tesseract-ocr/tesseract) installed at the system level (e.g. `brew install tesseract` on macOS or `apt install tesseract-ocr` on Debian/Ubuntu).
 
 ### 2. Clone the Repository
 ```bash
@@ -82,10 +83,10 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-### 4. (Optional) Apple Silicon MLX Acceleration
-For ultra-fast neural inference on Apple Silicon Macs:
+### 4. Apple Silicon MLX Acceleration (macOS, included)
+`requirements.txt` installs `mlx-vlm` (**0.8.1 or newer**, required for Granite Docling v2) automatically on Apple Silicon Macs. When `--device` is `auto` or `mps` and MLX is importable, both Granite pipelines run on MLX; otherwise they fall back to Hugging Face Transformers (CPU/CUDA). To install it manually into an existing environment:
 ```bash
-pip install mlx-vlm
+pip install "mlx-vlm>=0.8.1" "transformers>=5.23.0,<6"
 ```
 
 ### 5. (Optional) Pre-download Built-in AI Models for Offline Use
@@ -127,6 +128,7 @@ Choice [DEFAULT=1]:
 Select Pipeline Engine:
 [1] Modular Pipeline (Fastest vector text + OCR; best for modern PDFs)
 [2] VLM Passover (End-to-end neural vision; best for complex/legacy/scans)
+[3] VLM Passover v2 (Granite Docling v2 500M; higher accuracy, MLX on Apple Silicon)
 Choice [DEFAULT=1]: 
 
 Image Resolution Scale:
@@ -238,6 +240,7 @@ Run directly from terminal without prompts:
 ```bash
 ./.venv/bin/python rpg2md.py --preset digital_rulebook
 ./.venv/bin/python rpg2md.py --preset vintage_scans
+./.venv/bin/python rpg2md.py --preset vintage_scans_v2
 ```
 
 ---
@@ -256,7 +259,7 @@ Run directly from terminal without prompts:
 | `--download-models` | *flag* | `False` | Download all built-in AI models to local cache and exit. |
 | `--file <filename>` | *string* | `None` | Process only a specific PDF in `_input/`. |
 | `--pages <range>` | *string* | `None` | Page range to convert (e.g. `--pages 1-10` or `--pages 5`). |
-| `--pipeline` | `modular` \| `granite` \| `vlm` | `modular` | `modular` uses fast vector parsing + TableFormer; `granite` uses IBM Granite Docling 258M VLM. |
+| `--pipeline` | `modular` \| `granite` \| `granite-v2` \| `vlm` | `modular` | `modular` uses fast vector parsing + TableFormer; `granite` (alias `vlm`) uses IBM Granite Docling 258M VLM; `granite-v2` uses IBM Granite Docling v2 500M VLM (MLX on Apple Silicon, Transformers elsewhere). |
 | `--overwrite` | *flag* | `False` | Overwrite existing `.md` files and asset folders. |
 | `--scale <float>` | *float* | `3.0` | Image extraction resolution scale (1.0× to 4.0×). |
 | `--no-images` | *flag* | `False` | Disable image/map extraction entirely (text and tables only). |
@@ -272,7 +275,7 @@ Run directly from terminal without prompts:
 | `--table-mode` | `accurate` \| `fast` \| `none` | `accurate` | `accurate` uses IBM TableFormer for multi-column wrapped stat blocks. |
 | `--table-images` | *flag* | `False` | Save cropped visual snapshot PNGs of tables. |
 | `--no-headings` | *flag* | `False` | Disable automatic heading hierarchy detection (`#`, `##`, `###`). |
-| `--device` | `auto` \| `mps` \| `cpu` \| `cuda` | `auto` | Compute device (`mps` for Apple Silicon GPU, `cuda` for NVIDIA GPU, `cpu` for generic CPU). |
+| `--device` | `auto` \| `mps` \| `cpu` \| `cuda` | `auto` | Compute device (`mps` for Apple Silicon GPU, `cuda` for NVIDIA GPU, `cpu` for generic CPU). The Granite pipelines use MLX when this is `auto` or `mps` and `mlx-vlm` is installed. |
 | `--threads` | *integer* | *Auto* | CPU worker threads (auto-detects hardware topology). |
 
 ---
@@ -297,23 +300,30 @@ Run directly from terminal without prompts:
 ./.venv/bin/python rpg2md.py --preset vintage_scans
 ```
 
-### 3. Heading-Based Image Naming
+### 3. Higher-Accuracy Neural Vision (Granite Docling v2 500M)
+```bash
+./.venv/bin/python rpg2md.py --preset vintage_scans_v2
+# or without a preset:
+./.venv/bin/python rpg2md.py --pipeline granite-v2 --naming-scheme heading --vlm none
+```
+
+### 4. Heading-Based Image Naming
 Names all artwork after the section it appears under (e.g. `combat_rules_001.png`, `ancient_red_dragon_001.png`):
 ```bash
 ./.venv/bin/python rpg2md.py --naming-scheme heading
 ```
 
-### 4. Convert a Specific Chapter or Page Range (e.g. Pages 10 to 25)
+### 5. Convert a Specific Chapter or Page Range (e.g. Pages 10 to 25)
 ```bash
 ./.venv/bin/python rpg2md.py --file "Rulebook.pdf" --pages 10-25
 ```
 
-### 5. Apple Silicon Neural OCR (macOS)
+### 6. Apple Silicon Neural OCR (macOS)
 ```bash
 ./.venv/bin/python rpg2md.py --ocr apple --scale 3.0
 ```
 
-### 6. Local Vision AI for Fantasy Image Alt-Text (Qwen2.5-VL)
+### 7. Local Vision AI for Fantasy Image Alt-Text (Qwen2.5-VL)
 ```bash
 ./.venv/bin/python rpg2md.py --vlm local --vlm-model "Qwen2.5-VL-7B-Instruct-GGUF" --vlm-words 5
 ```
@@ -324,13 +334,41 @@ Names all artwork after the section it appears under (e.g. `combat_rules_001.png
 
 | Engine / Model | Type | Cache Location | How It Is Managed |
 | :--- | :--- | :--- | :--- |
-| **IBM Granite Docling (258M)** | End-to-End Vision Model | `~/.cache/huggingface/hub/models--ibm-granite--granite-docling-258M/` | Verified & downloaded on first run via `huggingface_hub`. |
+| **IBM Granite Docling (258M)** | End-to-End Vision Model (~0.5 GB) | `~/.cache/huggingface/hub/models--ibm-granite--granite-docling-258M/` | Verified & downloaded on first run via `huggingface_hub`. |
+| **IBM Granite Docling (258M MLX)** | Apple Silicon build of the 258M model (~0.6 GB) | `~/.cache/huggingface/hub/models--ibm-granite--granite-docling-258M-mlx/` | Downloaded instead of the 258M weights when MLX is available. |
+| **IBM Granite Docling v2 (500M)** | End-to-End Vision Model, DocLang output (~1.2 GB) | `~/.cache/huggingface/hub/models--ibm-granite--granite-docling-v2-500m/` | Verified & downloaded on first `granite-v2` run via `huggingface_hub`; the same weights serve MLX and Transformers. |
 | **SmolVLM-256M** | Compact Vision Model | `~/.cache/huggingface/hub/models--HuggingFaceTB--SmolVLM-256M-Instruct/` | Verified & downloaded on first run for image alt-text. |
 | **Docling Layout Heron** | CNN Layout Detector | `~/.cache/huggingface/hub/models--docling-project--docling-layout-heron/` | Auto-cached by Docling for multi-column parsing. |
 | **EasyOCR** | PyTorch (CRAFT + ResNet) | `~/.EasyOCR/model/` | PyTorch neural network weights for legacy scans. |
 | **Tesseract OCR** | Open Source OCR Engine | System binaries (`tesseract`) | Standard OCR engine for non-scanned layout text. |
 | **Apple Vision (`ocrmac`)** | macOS Native Framework | **0 MB** (Built into macOS) | Native Apple Silicon Neural Engine execution. |
 | **DeepSeek-OCR-2 / Qwen2.5-VL** | Frontier VLM (GGUF) | User-managed endpoint | Served locally via **LM Studio / Unsloth / `llama-server`** at `http://127.0.0.1:8888/v1`. |
+
+### Granite Docling v2 (500M) & Apple Silicon MLX Notes
+
+- **What it is:** the second-generation Granite Docling VLM from IBM (released Nov 30, 2026). It converts each page into **DocLang**, a markup that keeps every element's type, bounding box and reading order, which Docling then exports to Markdown. It is more accurate than the 258M model, especially on dense pages, small print, tables, and non-English text. See the [announcement](https://huggingface.co/blog/ibm-granite/granite-docling-v2-compact-vision-language-models) and the [model card](https://huggingface.co/ibm-granite/granite-docling-v2-500m).
+- **Requirements:** Docling **2.155.0 or newer** (this repo pins 2.157+), `transformers>=5.23.0`, and on Apple Silicon `mlx-vlm>=0.8.1`. All three are in `requirements.txt`.
+- **Engine selection:** with `--device auto` or `mps`, `mlx` and `mlx-vlm` importable, RPG2MD runs the model on **MLX**; otherwise it falls back to **Transformers** (including `--device cpu`).
+- **Model sizes:** Granite Docling 258M ≈ 0.5 GB, 258M MLX ≈ 0.6 GB, Granite Docling v2 500M ≈ 1.2 GB. (The larger v2 2B model is not exposed by RPG2MD.)
+- **Reference timing (M2 Max, 64 GB, 2 scan-style pages, model load included):** about 13 s with 258M on MLX and about 16-18 s with v2 500M on MLX. Your results will vary with page density and scale.
+- **Output:** the Markdown, heading-based image naming and `_assets/` handling work the same as with the other pipelines.
+
+---
+
+## ❓ FAQ
+
+### Docling is powerful on its own. What does RPG2MD add?
+
+Docling does the heavy lifting: layout analysis, multi-column reading order, OCR, table and stat-block parsing, and the Granite Docling VLM pipeline are all Docling features. RPG2MD switches them on, tunes them for tabletop books, and wraps them in a workflow:
+
+- **Self-contained book folders**: each PDF becomes `_output/<DocName>/` with its own `_assets/` folder and `.md`, ready for Obsidian, Zed, or a static site. Docling on its own writes output wherever it is pointed.
+- **Meaningful image names**: extracted images are named after the heading they appear under (e.g. `ancient_red_dragon_001.png`) instead of generic names.
+- **Wizard and presets**: an interactive wizard plus saved presets (Digital Rulebook, Vintage Scans) replace dozens of Docling flags.
+- **Model preflight**: required models are checked and downloaded up front with visible status, so runs don't stall silently.
+- **Concise alt-text**: short image descriptions from SmolVLM or a local vision model endpoint.
+- **Batch loop**: convert several PDFs or folders in a row without restarting.
+
+In short, RPG2MD is a convenience layer built for RPG books rather than a different converter. Docling's own CLI can produce similar Markdown, but with more configuration and less organized output.
 
 ---
 
