@@ -61,7 +61,7 @@ rpg2md/
 > [!NOTE]
 > `pip install -r requirements.txt` installs everything needed for all conversion modes, including the OCR engines and the Granite Docling VLM stack (`docling[vlm,rapidocr]`, `transformers>=5.23`, and `mlx-vlm` on Apple Silicon). Be aware that **EasyOCR pulls in PyTorch (~2 GB)** even if you never use OCR. If you only need digital-text PDFs and want a lighter install, you can skip it by installing Docling alone:
 > ```bash
-> pip install "docling>=2.157.0"
+> pip install "docling>=2.157.0,<3"
 > ```
 > Optional extras: **Tesseract OCR** requires the [Tesseract engine](https://github.com/tesseract-ocr/tesseract) installed at the system level (e.g. `brew install tesseract` on macOS or `apt install tesseract-ocr` on Debian/Ubuntu).
 

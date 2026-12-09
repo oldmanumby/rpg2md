@@ -1,5 +1,5 @@
 # Core PDF Parsing & Conversion Engine (includes IBM Granite Docling VLM support; v2 500M needs 2.155+)
-docling[vlm,rapidocr]>=2.157.0
+docling[vlm,rapidocr]>=2.157.0,<3
 
 # Optional OCR & Vision Engines
 easyocr>=1.7.0
