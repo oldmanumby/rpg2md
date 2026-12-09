@@ -402,7 +402,7 @@ In short, RPG2MD is a convenience layer built for RPG books rather than a differ
 
 ---
 
-## ⚠️ Known Issues
+## ⚠️ Known Issues & Limitations
 
 RPG2MD leans on Docling's layout and heading analysis, so the Markdown is only as good as what the PDF gives it. Please check the output before you rely on it. A few things you may run into:
 

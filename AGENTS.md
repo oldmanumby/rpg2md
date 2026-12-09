@@ -39,4 +39,4 @@ How to run **rpg2md** (PDF to Markdown converter) without getting stuck on promp
 ## Check the output afterward
 - Look at the console notes (lines starting with 🔖) to see which heading method was used, and whether there was a flat-heading warning.
 - Check the heading levels in the Markdown (`grep -n "^#" _output/<DocName>/<DocName>.md`).
-- Read the **Known Issues** section in [README.md](README.md): font-guessed deep heading levels can collapse together, words can be glued at line breaks, complex tables can break, and bold run-in labels or stat-block text can become false headings.
+- Read the **Known Issues & Limitations** section in [README.md](README.md): font-guessed deep heading levels can collapse together, words can be glued at line breaks, complex tables can break, and bold run-in labels or stat-block text can become false headings.
