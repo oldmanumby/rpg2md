@@ -332,8 +332,8 @@ Here is another image:
         finally:
             shutil.rmtree(temp_dir)
 
-    def test_heading_hierarchy_off_by_default(self):
-        """Docling's heading-hierarchy inference stays off by default (flat ## headings, as in 1.3.x)."""
+    def test_heading_hierarchy_stage_enabled_in_pipeline(self):
+        """The modular pipeline is built with the heading-hierarchy stage enabled; it is switched per document."""
         from docling.datamodel.base_models import InputFormat
 
         base = dict(
@@ -341,22 +341,77 @@ Here is another image:
             vlm_words=5, ocr="none", ocr_scale=2.0, force_ocr=False, table_mode="fast",
             table_images=False,
         )
+        args = argparse.Namespace(**base)
+        opts = rpg2md.build_converter(args).format_to_options[InputFormat.PDF].pipeline_options
+        self.assertTrue(opts.heading_hierarchy_options.enabled)
 
-        def hierarchy_enabled(**overrides):
-            args = argparse.Namespace(**{**base, **overrides})
-            opts = rpg2md.build_converter(args).format_to_options[InputFormat.PDF].pipeline_options
-            return opts.heading_hierarchy_options.enabled
-
-        # Default (no flag, no preset): inference disabled
-        self.assertFalse(hierarchy_enabled(no_headings=True))
-        # Opt-in via --headings
-        self.assertTrue(hierarchy_enabled(no_headings=False))
-
-        # Built-in presets keep the inference off
+        # Built-in presets use bookmark auto-detection
         for preset in sorted((rpg2md.BASE_DIR / "presets").glob("*.json")):
             data = json.loads(preset.read_text(encoding="utf-8"))
-            self.assertTrue(data.get("no_headings"), msg=f"{preset.name} should keep no_headings=true")
+            self.assertEqual(data.get("no_headings"), "auto", msg=f"{preset.name} should use no_headings=auto")
 
+    def test_headings_setting_normalization(self):
+        """Preset no_headings accepts "auto" plus the old boolean true/false values."""
+        self.assertEqual(rpg2md.normalize_headings_setting("auto"), "auto")
+        self.assertEqual(rpg2md.normalize_headings_setting("AUTO"), "auto")
+        self.assertIs(rpg2md.normalize_headings_setting(True), True)
+        self.assertIs(rpg2md.normalize_headings_setting(False), False)
+        self.assertEqual(rpg2md.normalize_headings_setting(None), "auto")
+
+        temp_dir = Path(tempfile.mkdtemp())
+        try:
+            for raw, expected in [('"auto"', "auto"), ("true", True), ("false", False)]:
+                preset = temp_dir / "p.json"
+                preset.write_text('{"no_headings": %s}' % raw, encoding="utf-8")
+                ns = rpg2md.load_preset_file(preset, argparse.Namespace())
+                if isinstance(expected, bool):
+                    self.assertIs(ns.no_headings, expected)
+                else:
+                    self.assertEqual(ns.no_headings, expected)
+        finally:
+            shutil.rmtree(temp_dir)
+
+    def test_heading_mode_auto_detection(self):
+        """Auto uses heading levels only when the PDF has bookmarks; explicit on/off wins."""
+        typst = rpg2md.BASE_DIR / ".notes" / "roundtrip" / "roundtrip_sample.pdf"
+        nobm = rpg2md.BASE_DIR / ".notes" / "roundtrip" / "roundtrip_sample_nobookmarks.pdf"
+        shadow = rpg2md.BASE_DIR / ".notes" / "heading_fix" / "in" / "compare_sample.pdf"
+
+        with mock.patch.object(rpg2md, "pdf_has_bookmarks", side_effect=lambda p: p == "bookmarked") as bm:
+            self.assertEqual(rpg2md.resolve_heading_mode("auto", "bookmarked"),
+                             (True, "Bookmarks found: using heading levels"))
+            self.assertEqual(rpg2md.resolve_heading_mode("auto", "plain"),
+                             (False, "No bookmarks found: keeping flat ## headings"))
+            # Explicit settings never look at bookmarks
+            bm.reset_mock()
+            self.assertTrue(rpg2md.resolve_heading_mode(False, "plain")[0])    # --headings
+            self.assertFalse(rpg2md.resolve_heading_mode(True, "bookmarked")[0])  # --no-headings
+            bm.assert_not_called()
+
+        # Real PDFs (skipped when the gitignored .notes samples are absent)
+        if typst.exists() and nobm.exists() and shadow.exists():
+            self.assertTrue(rpg2md.pdf_has_bookmarks(typst))
+            self.assertFalse(rpg2md.pdf_has_bookmarks(nobm))
+            self.assertFalse(rpg2md.pdf_has_bookmarks(shadow))
+        self.assertFalse(rpg2md.pdf_has_bookmarks(Path("/nonexistent/file.pdf")))
+
+    def test_cleanup_markdown_text(self):
+        """Decode leaked HTML entities and drop soft hyphens, but not in code or table pipes."""
+        clean = rpg2md.cleanup_markdown_text
+        self.assertEqual(clean("the future of D&amp;D!"), "the future of D&D!")
+        self.assertEqual(clean("(&lt;30% practicing) &gt; x"), "(<30% practicing) > x")
+        self.assertEqual(clean("&quot;q&quot; &#169;"), '"q" \u00a9')
+        self.assertEqual(clean("unknown &notanentity; stays"), "unknown &notanentity; stays")
+        # Code blocks and inline code untouched
+        self.assertEqual(clean("`a &amp; b`"), "`a &amp; b`")
+        self.assertEqual(clean("```\n&amp;\n```"), "```\n&amp;\n```")
+        # Table pipes stay escaped
+        self.assertEqual(clean("| a &#124; b | D&amp;D |"), "| a &#124; b | D&D |")
+        self.assertEqual(clean("| a &#x7C; b |"), "| a &#x7C; b |")
+        # Soft hyphen plus stray space at a line break
+        self.assertEqual(clean("they built breakwa\u00ad ters, warehouses"), "they built breakwaters, warehouses")
+        self.assertEqual(clean("breakwa\u00adters"), "breakwaters")
+        self.assertEqual(clean("`x\u00ad y`"), "`x\u00ad y`")
 
     def test_true_heading_levels_serializer(self):
         """With --headings, Markdown headings use '#' x SectionHeaderItem.level; a title stays '#'."""

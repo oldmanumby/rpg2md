@@ -19,6 +19,7 @@ os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 import argparse
 import base64
 import html
+import html.entities
 import itertools
 import json
 import logging
@@ -260,7 +261,7 @@ def save_preset(
         "force_ocr": getattr(args, "force_ocr", False),
         "table_mode": getattr(args, "table_mode", "accurate"),
         "table_images": getattr(args, "table_images", False),
-        "no_headings": getattr(args, "no_headings", True),
+        "no_headings": normalize_headings_setting(getattr(args, "no_headings", HEADINGS_AUTO)),
         "device": getattr(args, "device", "auto"),
         "threads": getattr(args, "threads", get_optimal_threads()),
     }
@@ -279,6 +280,8 @@ def load_preset_file(preset_path: Path, args: Any) -> Any:
         data = json.loads(preset_path.read_text(encoding="utf-8"))
         for k, v in data.items():
             if k not in ("file", "pages", "overwrite", "interactive", "download_models"):
+                if k == "no_headings":
+                    v = normalize_headings_setting(v)
                 setattr(args, k, v)
         return args
     except Exception as e:
@@ -600,8 +603,11 @@ def build_converter(args: argparse.Namespace) -> DocumentConverter:
         opts.table_structure_options = TableStructureOptions(mode=table_mode)
     opts.generate_table_images = args.table_images
 
-    if not args.no_headings:
-        opts.heading_hierarchy_options = HeadingHierarchyOptions(enabled=True)
+    # Always enable the heading-hierarchy stage in the pipeline; it is switched on or off per
+    # document (auto / --headings / --no-headings) by set_heading_inference_active(), so mixed
+    # batches do not rebuild the pipeline.
+    opts.heading_hierarchy_options = HeadingHierarchyOptions(enabled=True)
+    install_heading_mode_switch()
 
     opts.accelerator_options = AcceleratorOptions(
         device=args.device,
@@ -780,7 +786,19 @@ def run_interactive_wizard(args: argparse.Namespace) -> argparse.Namespace:
         print("-- Advanced Settings (Only shown if [2] Advanced was chosen)")
         print("------------------------------------------------------------\n")
 
-        args.no_headings = not prompt_yn("Enable automatic heading hierarchy (#, ##, ###)?", default_yes=not getattr(args, "no_headings", True))
+        current_headings = normalize_headings_setting(getattr(args, "no_headings", HEADINGS_AUTO))
+        headings_default_idx = {HEADINGS_AUTO: 1, False: 2, True: 3}[current_headings]
+        headings_choice = prompt_choice_custom(
+            "Heading Levels (heading hierarchy):",
+            [
+                "Auto (use heading levels when the PDF has bookmarks, flat ## otherwise)",
+                "Always on (heading levels from bookmarks, numbering and font style)",
+                "Always off (flat ## headings)"
+            ],
+            default_idx=headings_default_idx,
+            prompt_label=f"Choice [DEFAULT={headings_default_idx}]: "
+        )
+        args.no_headings = {1: HEADINGS_AUTO, 2: False, 3: True}[headings_choice]
 
         if not args.no_images:
             naming_choice = prompt_choice_custom(
@@ -974,6 +992,163 @@ def postprocess_assets_and_links(
 
 
 # ---------------------------------------------------------------------------
+# Heading Mode: Auto (PDF Bookmarks), On, Off
+# ---------------------------------------------------------------------------
+
+# Preset / args value for args.no_headings:
+#   "auto" -> heading levels on only when the PDF has a bookmark outline (the default)
+#   False  -> heading levels forced on  (--headings)
+#   True   -> heading levels forced off (--no-headings)
+HEADINGS_AUTO = "auto"
+
+# Per-document switch read by the patched heading-hierarchy stage. The Docling pipeline is
+# always built with HeadingHierarchyOptions(enabled=True) for the modular pipeline, because
+# changing pipeline options between documents makes Docling rebuild the pipeline (and reload
+# its models). The stage itself is skipped per document when this flag is False.
+_heading_inference_active = True
+
+
+def normalize_headings_setting(value: Any) -> Any:
+    """Normalize a preset/args no_headings value to "auto", True (off) or False (on)."""
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v == HEADINGS_AUTO:
+            return HEADINGS_AUTO
+        if v in ("true", "off", "no", "1"):
+            return True
+        if v in ("false", "on", "yes", "0"):
+            return False
+        return HEADINGS_AUTO
+    if value is None:
+        return HEADINGS_AUTO
+    return bool(value)
+
+
+def pdf_has_bookmarks(pdf_path: Path) -> bool:
+    """Return True if the PDF has a non-empty bookmark outline (checked with pypdfium2)."""
+    try:
+        import pypdfium2
+        doc = pypdfium2.PdfDocument(str(pdf_path))
+        try:
+            return any(True for _ in doc.get_toc())
+        finally:
+            doc.close()
+    except Exception:
+        return False
+
+
+def resolve_heading_mode(setting: Any, pdf_path: Path) -> Tuple[bool, str]:
+    """Decide whether to use heading levels for one PDF.
+
+    Returns (use_heading_levels, one-line console note). Explicit on/off always wins;
+    "auto" turns heading levels on only when the PDF has bookmarks.
+    """
+    setting = normalize_headings_setting(setting)
+    if setting is False:
+        return True, "Heading levels forced on (--headings or preset)"
+    if setting is True:
+        return False, "Heading levels forced off (--no-headings or preset): flat ## headings"
+    if pdf_has_bookmarks(pdf_path):
+        return True, "Bookmarks found: using heading levels"
+    return False, "No bookmarks found: keeping flat ## headings"
+
+
+def _patched_heading_hierarchy_call(self, conv_res):
+    """HeadingHierarchyModel.__call__ that honours the per-document heading switch."""
+    if not _heading_inference_active:
+        conv_res._pdf_outline = None
+        return conv_res.document
+    return _original_heading_hierarchy_call(self, conv_res)
+
+
+_original_heading_hierarchy_call = None
+
+
+def install_heading_mode_switch() -> None:
+    """Patch Docling's heading-hierarchy stage so it can be switched per document."""
+    global _original_heading_hierarchy_call
+    from docling.models.stages.heading_hierarchy.heading_hierarchy_model import HeadingHierarchyModel
+
+    if _original_heading_hierarchy_call is None:
+        _original_heading_hierarchy_call = HeadingHierarchyModel.__call__
+        HeadingHierarchyModel.__call__ = _patched_heading_hierarchy_call
+
+
+def set_heading_inference_active(active: bool) -> None:
+    global _heading_inference_active
+    _heading_inference_active = active
+
+
+# ---------------------------------------------------------------------------
+# Markdown Text Cleanup (HTML Entities, Soft Hyphens)
+# ---------------------------------------------------------------------------
+
+# Fenced code blocks (``` or ~~~) and inline code spans (`...`, ``...``).
+_MD_CODE_RE = re.compile(
+    r"(?ms)^(?P<fence>`{3,}|~{3,})[^\n]*\n.*?^(?P=fence)[ \t]*$"
+    r"|(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)"
+)
+_HTML_ENTITY_RE = re.compile(r"&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,31});")
+# Entities that stand for a pipe; decoding them inside a table row would break the table.
+_PIPE_ENTITY_NAMES = {"verbar", "vert", "VerticalLine", "mid"}
+# Discretionary (soft) hyphen: marks a hyphenation point, never part of the word.
+_SOFT_HYPHEN = "\u00ad"
+
+
+def _decode_entity(entity: str, in_table_row: bool) -> str:
+    body = entity[1:-1]
+    if in_table_row:
+        if body.lower() in ("#124", "#x7c") or body in _PIPE_ENTITY_NAMES:
+            return entity
+    if not body.startswith("#") and body not in html.entities.html5:
+        return entity  # not a real named entity (html.unescape would decode a prefix like "&not")
+    decoded = html.unescape(entity)
+    if decoded == entity:
+        return entity
+    if in_table_row and "|" in decoded:
+        return entity
+    return decoded
+
+
+def _clean_markdown_segment(segment: str) -> str:
+    out_lines = []
+    for line in segment.split("\n"):
+        in_table_row = line.lstrip().startswith("|")
+        line = _HTML_ENTITY_RE.sub(lambda m: _decode_entity(m.group(0), in_table_row), line)
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+def cleanup_markdown_text(content: str) -> str:
+    """Clean Docling's Markdown text outside code blocks and inline code.
+
+    - Decodes HTML entities that Docling's Markdown serializer escapes into text
+      ("D&amp;D" -> "D&D", "(&lt;30%" -> "(<30%"). Entities for a pipe ("&#124;") are kept
+      inside table rows so the table stays valid.
+    - Removes soft hyphens (U+00AD) left at line breaks, together with a stray space after
+      them ("breakwa<U+00AD> ters" -> "breakwaters").
+    """
+    parts = []
+    pos = 0
+    for m in _MD_CODE_RE.finditer(content):
+        parts.append(_clean_markdown_segment(content[pos:m.start()]))
+        parts.append(m.group(0))
+        pos = m.end()
+    parts.append(_clean_markdown_segment(content[pos:]))
+    content = "".join(parts)
+
+    # Soft hyphens outside code: drop the soft hyphen and horizontal whitespace right after it.
+    cleaned = []
+    pos = 0
+    for m in _MD_CODE_RE.finditer(content):
+        cleaned.append(re.sub(_SOFT_HYPHEN + r"[ \t]*", "", content[pos:m.start()]))
+        cleaned.append(m.group(0))
+        pos = m.end()
+    cleaned.append(re.sub(_SOFT_HYPHEN + r"[ \t]*", "", content[pos:]))
+    return "".join(cleaned)
+
+
+# ---------------------------------------------------------------------------
 # Main Conversion Workflow
 # ---------------------------------------------------------------------------
 
@@ -1066,20 +1241,26 @@ def convert_single_pdf(
 
     pipeline_label = get_pipeline_label(args.pipeline)
 
+    use_heading_levels, heading_note = resolve_heading_mode(
+        getattr(args, "no_headings", HEADINGS_AUTO), pdf_path
+    )
+    set_heading_inference_active(use_heading_levels)
+    print(f"  🔖 {heading_note}")
+
     try:
         with LiveActivityStatus(f"Converting with {pipeline_label} (Neural Layout & Tables)..."):
             result = converter.convert(str(pdf_path), page_range=page_range)
             doc = result.document
 
-            if args.no_headings:
-                # Default: Docling's own Markdown export (flat ## headings, as in 1.3.x)
+            if not use_heading_levels:
+                # Flat ## headings (Docling's own Markdown export, as in 1.3.x)
                 doc.save_as_markdown(
                     filename=out_md,
                     artifacts_dir=temp_raw_assets,
                     image_mode=ImageRefMode.REFERENCED if not args.no_images else ImageRefMode.PLACEHOLDER
                 )
             else:
-                # --headings: write each heading at Docling's true level
+                # Heading levels on: write each heading at Docling's true level
                 save_markdown_true_heading_levels(
                     doc=doc,
                     filename=out_md,
@@ -1100,6 +1281,13 @@ def convert_single_pdf(
                 vlm_model=args.vlm_model,
                 vlm_words=args.vlm_words
             )
+
+        # Text cleanup: decode leaked HTML entities and drop leftover soft hyphens
+        if out_md.exists():
+            md_content = out_md.read_text(encoding="utf-8")
+            cleaned_content = cleanup_markdown_text(md_content)
+            if cleaned_content != md_content:
+                out_md.write_text(cleaned_content, encoding="utf-8")
 
         if temp_raw_assets.exists():
             for f in temp_raw_assets.glob("*"):
@@ -1162,8 +1350,8 @@ def main():
     # Tables & Structure
     parser.add_argument("--table-mode", choices=["accurate", "fast", "none"], default="accurate", help="Table structure mode")
     parser.add_argument("--table-images", action="store_true", help="Save visual snapshot images of tables")
-    parser.add_argument("--headings", dest="no_headings", action="store_false", default=argparse.SUPPRESS, help="Enable Docling's automatic heading hierarchy inference (#, ##, ###, ...). Heading hierarchy is off unless this flag is given")
-    parser.add_argument("--no-headings", dest="no_headings", action="store_true", default=True, help="Keep heading hierarchy inference off (the default)")
+    parser.add_argument("--headings", dest="no_headings", action="store_const", const=False, default=argparse.SUPPRESS, help="Force Docling's heading hierarchy inference on, with headings written at Docling's true level (#, ##, ###, ...). Overrides bookmark auto-detection")
+    parser.add_argument("--no-headings", dest="no_headings", action="store_const", const=True, default=HEADINGS_AUTO, help="Force heading hierarchy inference off (flat ## headings). Overrides bookmark auto-detection. Without either flag, heading levels are automatic: on when the PDF has bookmarks, off otherwise")
 
     # Performance
     parser.add_argument("--device", choices=["auto", "mps", "cpu", "cuda"], default="auto", help="Compute accelerator device")

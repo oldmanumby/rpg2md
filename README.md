@@ -162,7 +162,11 @@ Choice [DEFAULT=1]:
 -- Advanced Settings (Only shown if [2] Advanced was chosen)
 ------------------------------------------------------------
 
-Enable automatic heading hierarchy (#, ##, ###)? (y/N): 
+Heading Levels (heading hierarchy):
+[1] Auto (use heading levels when the PDF has bookmarks, flat ## otherwise)
+[2] Always on (heading levels from bookmarks, numbering and font style)
+[3] Always off (flat ## headings)
+Choice [DEFAULT=1]: 
 
 Image Naming Scheme:
 [1] "img_001.png"
@@ -243,6 +247,17 @@ Run directly from terminal without prompts:
 ./.venv/bin/python rpg2md.py --preset vintage_scans_v2
 ```
 
+### 4. Heading Levels in Presets
+The preset key `no_headings` accepts three values:
+
+| Value | Meaning |
+| :--- | :--- |
+| `"auto"` | Heading levels on when the PDF has a bookmark outline, flat `##` otherwise (the built-in presets use this). |
+| `false` | Always on (same as `--headings`). |
+| `true` | Always off, flat `##` (same as `--no-headings`). |
+
+Older presets that store `true` or `false` keep working unchanged. A `--headings` or `--no-headings` flag on the command line overrides the preset.
+
 ---
 
 ## 🛠️ Command Line Interface (CLI) Reference
@@ -274,8 +289,8 @@ Run directly from terminal without prompts:
 | `--force-ocr` | *flag* | `False` | Force full-page raster OCR across every page. |
 | `--table-mode` | `accurate` \| `fast` \| `none` | `accurate` | `accurate` uses IBM TableFormer for multi-column wrapped stat blocks. |
 | `--table-images` | *flag* | `False` | Save cropped visual snapshot PNGs of tables. |
-| `--headings` | *flag* | `False` | Enable Docling's automatic heading hierarchy inference, which assigns deeper levels (`###`, `####`, `#####`) from PDF bookmarks, heading numbering and font style. Headings are written at Docling's true level (`#` × level, so a level-1 heading is `#`). Off by default, so headings stay flat `##` as in 1.3.x. |
-| `--no-headings` | *flag* | `True` | Keep automatic heading hierarchy inference off (the default). |
+| `--headings` | *flag* | `False` | Force Docling's heading hierarchy inference on, with headings written at Docling's true level (`#` × level, so a level-1 heading is `#`). Overrides the bookmark auto-detection. |
+| `--no-headings` | *flag* | `False` | Force heading hierarchy inference off (flat `##` headings). Overrides the bookmark auto-detection. When neither flag is given, heading levels are **automatic**: on when the PDF has a bookmark outline, off (flat `##`, as in 1.3.x) otherwise. Each document prints a one-line note saying which mode was used, e.g. `Bookmarks found: using heading levels`. |
 | `--device` | `auto` \| `mps` \| `cpu` \| `cuda` | `auto` | Compute device (`mps` for Apple Silicon GPU, `cuda` for NVIDIA GPU, `cpu` for generic CPU). The Granite pipelines use MLX when this is `auto` or `mps` and `mlx-vlm` is installed. |
 | `--threads` | *integer* | *Auto* | CPU worker threads (auto-detects hardware topology). |
 
