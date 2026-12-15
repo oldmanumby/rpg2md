@@ -418,6 +418,7 @@ RPG2MD leans on Docling's layout and heading analysis, so the Markdown is only a
 - **Heading levels without bookmarks or numbers**: levels guessed from font size are often right for the top levels, but deeper levels (H3 to H6) can end up lumped together. Scanned PDFs often come out flat for the same reason.
 - **Glued-together words**: when a word is split across a line break, RPG2MD can't always tell a real hyphen from a line-break hyphen, and some PDFs have no space where one should be (`psionicsusing`, `youmold`).
 - **Complex tables**: tables with several header rows, merged cells or unusual layouts can come out broken, or be saved as an image.
+- **Table of contents**: a book's contents pages often come out as a jumbled table, especially two-column contents, with page numbers in the wrong cells. Most people delete the table of contents from the Markdown after converting, since the headings already give the book's structure.
 - **False headings**: bold run-in labels and stat-block text (`Casting Time…`, `TRAITS`, `ACTIONS`) can be picked up as headings.
 - **Basic built-in captions**: SmolVLM is small, so its captions can be vague or wrong.
 - **It depends on the PDF**: results vary with how the PDF was made (digital export, scan, OCR, which tool produced it).
