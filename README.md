@@ -95,7 +95,7 @@ The first time you run RPG2MD, it lists the AI models it needs and asks when to 
 Before your first conversion, RPG2MD needs a few small AI models. They download once, are saved on this computer, and everything runs offline after that. Nothing about your PDFs is ever uploaded.
 
 Required
-  • Docling Layout & Tables: approx. 150 MB
+  • Docling Layout & Tables: approx. 500 MB
       For modern PDFs. Converts the headings, text, images, and tables on each page.
 
   • Granite Docling v2 (500M): approx. 1.2 GB

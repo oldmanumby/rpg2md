@@ -470,7 +470,7 @@ def render_model_screen(show_status: bool = False) -> str:
         "on this computer, and everything runs offline after that. Nothing about your PDFs is ever uploaded.\n"
         "\n"
         "Required\n"
-        f"  • Docling Layout & Tables: approx. 150 MB{status('layout')}\n"
+        f"  • Docling Layout & Tables: approx. 500 MB{status('layout')}\n"
         "      For modern PDFs. Converts the headings, text, images, and tables on each page.\n"
         "\n"
         f"  • Granite Docling v2 (500M): approx. 1.2 GB{status('granite-v2')}\n"

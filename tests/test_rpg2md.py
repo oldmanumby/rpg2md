@@ -174,7 +174,7 @@ class TestRPG2MDHelpers(unittest.TestCase):
             "Before your first conversion, RPG2MD needs a few small AI models. They download once, are saved on this computer, and everything runs offline after that. Nothing about your PDFs is ever uploaded.\n"
             "\n"
             "Required\n"
-            "  • Docling Layout & Tables: approx. 150 MB\n"
+            "  • Docling Layout & Tables: approx. 500 MB\n"
             "      For modern PDFs. Converts the headings, text, images, and tables on each page.\n"
             "\n"
             "  • Granite Docling v2 (500M): approx. 1.2 GB\n"
@@ -196,7 +196,7 @@ class TestRPG2MDHelpers(unittest.TestCase):
         self.assertEqual(rpg2md.render_model_screen(), expected)
         with mock.patch.object(rpg2md, "is_model_installed", side_effect=lambda m: m["key"] != "granite-v2-2b"):
             status = rpg2md.render_model_screen(show_status=True)
-        self.assertIn("approx. 150 MB  [Installed]", status)
+        self.assertIn("approx. 500 MB  [Installed]", status)
         self.assertIn("up to 6 GB  [Not downloaded]", status)
 
     def test_model_screen_choices(self):
