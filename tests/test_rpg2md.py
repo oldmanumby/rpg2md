@@ -795,5 +795,82 @@ class TestPdfTypeDetection(unittest.TestCase):
         self.assertEqual(rpg2md.detect_pdf_type(Path("/nonexistent/file.pdf")), "digital")
 
 
+class TestStoreWatermarkRemoval(unittest.TestCase):
+    WM = "Brian Umberger (Order #28754527)"
+
+    def test_detects_line_repeated_on_most_pages(self):
+        pages = [[self.WM, f"{n} PROWLERS PARAGONS"] for n in range(1, 11)]
+        self.assertEqual(rpg2md.find_watermark_lines(pages), [self.WM])
+
+    def test_running_headers_with_page_numbers_are_not_watermarks(self):
+        pages = [[f"{n} PROWLERS PARAGONS", f"PROWLERS PARAGONS {n + 1}"] for n in range(1, 11)]
+        self.assertEqual(rpg2md.find_watermark_lines(pages), [])
+
+    def test_page_numbers_alone_are_ignored(self):
+        for label in ("12", "- 7 -", "Page 3", "iv", "12 / 195"):
+            self.assertEqual(rpg2md.find_watermark_lines([[label]] * 6), [], label)
+
+    def test_thresholds(self):
+        # Fewer than half the pages: not a watermark.
+        pages = [[self.WM] if n < 4 else [f"Chapter {n}"] for n in range(10)]
+        self.assertEqual(rpg2md.find_watermark_lines(pages), [])
+        # Exactly half the pages is enough.
+        pages = [[self.WM] if n < 5 else [f"Chapter {n}"] for n in range(10)]
+        self.assertEqual(rpg2md.find_watermark_lines(pages), [self.WM])
+        # At least 3 pages, even in a short PDF.
+        self.assertEqual(rpg2md.find_watermark_lines([[self.WM]] * 2), [])
+        self.assertEqual(rpg2md.find_watermark_lines([[self.WM]] * 3), [self.WM])
+
+    def test_counted_once_per_page_and_whitespace_normalized(self):
+        pages = [[self.WM, "  Brian   Umberger (Order #28754527) "]] * 2 + [[], [], []]
+        self.assertEqual(rpg2md.find_watermark_lines(pages), [])
+        pages = [["Brian   Umberger (Order #28754527)"]] * 4 + [[]]
+        self.assertEqual(rpg2md.find_watermark_lines(pages), [self.WM])
+
+    def test_scanned_pdf_without_text_and_unreadable_pdf(self):
+        self.assertEqual(rpg2md.find_watermark_lines([[], [], [], []]), [])
+        self.assertEqual(rpg2md.detect_store_watermarks(Path("/nonexistent/file.pdf")), [])
+
+    def test_remove_standalone_lines_and_collapse_blanks(self):
+        md = f"{self.WM}\n\n# Title\n\nText.\n\n![Image](_assets/001_img.png)\n\n{self.WM}\n\n# NEXT\n"
+        out, removed = rpg2md.remove_watermark_lines(md, [self.WM])
+        self.assertEqual(out, "# Title\n\nText.\n\n![Image](_assets/001_img.png)\n\n# NEXT\n")
+        self.assertEqual(removed, {self.WM: 2})
+
+    def test_remove_at_end_of_file(self):
+        md = f"DESCRIPTION\n\n{self.WM}\n\nPROWLERS\n"
+        out, removed = rpg2md.remove_watermark_lines(md, [self.WM])
+        self.assertEqual(out, "DESCRIPTION\n\nPROWLERS\n")
+        md = f"DESCRIPTION\n\n{self.WM}\n"
+        self.assertEqual(rpg2md.remove_watermark_lines(md, [self.WM])[0], "DESCRIPTION\n")
+
+    def test_partial_matches_and_other_lines_are_kept(self):
+        md = f"Thanks to B.A. Umberger and others.\nPurchased by {self.WM} today.\n{self.WM} extra\n"
+        out, removed = rpg2md.remove_watermark_lines(md, [self.WM])
+        self.assertEqual(out, md)
+        self.assertEqual(removed, {})
+
+    def test_tables_only_when_row_is_only_the_watermark(self):
+        md = f"| A | B |\n|---|---|\n| {self.WM} |  |\n| x | {self.WM} |\n"
+        out, removed = rpg2md.remove_watermark_lines(md, [self.WM])
+        self.assertEqual(out, f"| A | B |\n|---|---|\n| x | {self.WM} |\n")
+        self.assertEqual(removed, {self.WM: 1})
+
+    def test_code_blocks_left_alone_and_blank_runs_elsewhere_kept(self):
+        fence = chr(96) * 3
+        md = f"A\n\n\n\nB\n\n{fence}\n{self.WM}\n{fence}\n\n{self.WM}\n\nC\n"
+        out, removed = rpg2md.remove_watermark_lines(md, [self.WM])
+        self.assertEqual(out, f"A\n\n\n\nB\n\n{fence}\n{self.WM}\n{fence}\n\nC\n")
+        self.assertEqual(removed, {self.WM: 1})
+
+    def test_no_watermarks_changes_nothing(self):
+        md = "A\n\n\n\nB\n"
+        self.assertEqual(rpg2md.remove_watermark_lines(md, []), (md, {}))
+
+    def test_console_label_hides_order_number(self):
+        self.assertEqual(rpg2md.format_watermark_for_console(self.WM), "Brian Umberger (Order #…)")
+        self.assertEqual(rpg2md.format_watermark_for_console("Licensed to Jane"), "Licensed to Jane")
+
+
 if __name__ == "__main__":
     unittest.main()

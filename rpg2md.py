@@ -1692,6 +1692,200 @@ def cleanup_markdown_text(content: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Store Watermark Removal
+# ---------------------------------------------------------------------------
+
+# Share of the page height, at the top and at the bottom, checked for repeated lines.
+WATERMARK_EDGE_FRACTION = 0.08
+# A line is a watermark when it appears in the edge strips of at least half the pages...
+WATERMARK_MIN_SHARE = 0.5
+# ...and on at least this many pages.
+WATERMARK_MIN_PAGES = 3
+
+# Lines that are only a page number, e.g. "12", "- 12 -", "Page 12", "12 / 195", "iv".
+_PAGE_NUMBER_LINE_RE = re.compile(
+    r"^[\s\-–—|\[\]().]*(?:page\s*)?(?:\d+|[ivxlcdm]+)"
+    r"(?:\s*(?:/|of)\s*\d+)?[\s\-–—|\[\]().]*$",
+    re.IGNORECASE,
+)
+_FENCE_RE = re.compile(r"^\s{0,3}(" + chr(96) * 3 + r"|~~~)")
+
+
+def _normalize_ws(text: str) -> str:
+    return " ".join((text or "").split())
+
+
+def _edge_strip_lines(textpage, box: Tuple[float, float, float, float]) -> List[str]:
+    """Lines of horizontal text whose characters sit inside box (left, bottom, right, top).
+
+    Built character by character so rotated text (side tabs such as a vertical chapter name)
+    is left out, and a line that runs past the strip is cut at the strip's edge.
+    """
+    import math
+    import pypdfium2.raw as pdfium_c
+
+    left, bottom, right, top = box
+    lines: List[List[str]] = []
+    current: Optional[List[str]] = None
+    for k in range(textpage.count_chars()):
+        ch = textpage.get_text_range(k, 1)
+        if ch in ("\r", "\n"):
+            current = None
+            continue
+        x0, y0, x1, y1 = textpage.get_charbox(k, loose=True)
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        angle = pdfium_c.FPDFText_GetCharAngle(textpage.raw, k)
+        rotated = min(abs(angle), abs(angle - 2 * math.pi)) > 0.1
+        if rotated or not (left <= cx <= right and bottom <= cy <= top):
+            current = None
+            continue
+        if current is None:
+            current = []
+            lines.append(current)
+        current.append(ch)
+    return [s for s in (_normalize_ws("".join(chars)) for chars in lines) if s]
+
+
+def read_page_edge_lines(pdf_path: Path) -> List[List[str]]:
+    """The text lines in the top and bottom edge strips of every page (one list per page)."""
+    import pypdfium2
+
+    doc = pypdfium2.PdfDocument(str(pdf_path))
+    try:
+        pages: List[List[str]] = []
+        for idx in range(len(doc)):
+            page = doc[idx]
+            try:
+                width, height = page.get_size()
+                textpage = page.get_textpage()
+                try:
+                    strip = height * WATERMARK_EDGE_FRACTION
+                    lines = _edge_strip_lines(textpage, (0, 0, width, strip))
+                    lines += _edge_strip_lines(textpage, (0, height - strip, width, height))
+                finally:
+                    textpage.close()
+            finally:
+                page.close()
+            pages.append(lines)
+        return pages
+    finally:
+        doc.close()
+
+
+def find_watermark_lines(page_edge_lines: List[List[str]]) -> List[str]:
+    """Lines repeated exactly in the edge strips of at least half the pages (and 3+ pages).
+
+    Lines that are only a page number are ignored. Lines that differ from page to page only by
+    a page number (running headers such as "38 PROWLERS PARAGONS") never repeat exactly, so
+    they are not picked up.
+    """
+    total = len(page_edge_lines)
+    if total < WATERMARK_MIN_PAGES:
+        return []
+    counts: Dict[str, int] = {}
+    for lines in page_edge_lines:
+        for line in {_normalize_ws(l) for l in lines}:
+            if not line or _PAGE_NUMBER_LINE_RE.match(line):
+                continue
+            counts[line] = counts.get(line, 0) + 1
+    needed = max(WATERMARK_MIN_PAGES, (total + 1) // 2)
+    found = [line for line, n in counts.items() if n >= needed]
+    found.sort(key=lambda line: (-counts[line], line))
+    return found
+
+
+def detect_store_watermarks(pdf_path: Path) -> List[str]:
+    """Find store watermarks (e.g. "Name (Order #12345)") stamped on the page edges. Never raises."""
+    try:
+        return find_watermark_lines(read_page_edge_lines(pdf_path))
+    except Exception:
+        return []
+
+
+def _table_row_is_only(line: str, watermarks: set) -> Optional[str]:
+    """If a Markdown table row's only non-empty cell is a watermark, return that watermark."""
+    s = line.strip()
+    if not (s.startswith("|") and s.endswith("|") and len(s) > 1):
+        return None
+    cells = [_normalize_ws(c.replace("\\|", "|")) for c in re.split(r"(?<!\\)\|", s[1:-1])]
+    filled = [c for c in cells if c]
+    if len(filled) == 1 and filled[0] in watermarks:
+        return filled[0]
+    return None
+
+
+def remove_watermark_lines(content: str, watermarks: List[str]) -> Tuple[str, Dict[str, int]]:
+    """Remove Markdown lines (or whole table rows) whose text is exactly a watermark line.
+
+    Partial matches inside other text are kept, and fenced code blocks are left alone.
+    Extra blank lines left behind by a removal are collapsed; blank lines elsewhere are
+    untouched. Returns (new content, removals per watermark).
+    """
+    removed: Dict[str, int] = {}
+    targets = {_normalize_ws(w) for w in watermarks if _normalize_ws(w)}
+    if not targets or not content:
+        return content, removed
+    lines = content.split("\n")
+    keep = [True] * len(lines)
+    in_fence = False
+    for i, line in enumerate(lines):
+        body = line.rstrip("\r")
+        if _FENCE_RE.match(body):
+            in_fence = not in_fence
+            continue
+        hit = None
+        if not in_fence:
+            text = _normalize_ws(body)
+            if text in targets:
+                hit = text
+            elif body.lstrip().startswith("|"):
+                hit = _table_row_is_only(body, targets)
+        if hit is not None:
+            keep[i] = False
+            removed[hit] = removed.get(hit, 0) + 1
+    if not removed:
+        return content, removed
+
+    def blank(i: int) -> bool:
+        return keep[i] and not lines[i].strip()
+
+    last = len(lines) - 1  # content ending in "\n" splits to a final "" element
+    i = 0
+    while i < len(lines):
+        if keep[i]:
+            i += 1
+            continue
+        j = i
+        while j < len(lines) and not keep[j]:
+            j += 1
+        prev = i - 1
+        while prev >= 0 and not keep[prev]:
+            prev -= 1
+        if j >= len(lines) or (j == last and lines[j] == ""):
+            # Removed at the end: drop blank lines just before it.
+            k = prev
+            while k >= 0 and blank(k):
+                keep[k] = False
+                k -= 1
+        elif prev < 0:
+            # Removed at the start: drop blank lines just after it.
+            k = j
+            while k < len(lines) and blank(k):
+                keep[k] = False
+                k += 1
+        elif blank(prev) and blank(j):
+            # Blank lines on both sides now meet: keep one of them.
+            keep[j] = False
+        i = j
+    return "\n".join(line for line, k in zip(lines, keep) if k), removed
+
+
+def format_watermark_for_console(text: str) -> str:
+    """Hide order numbers in the console line: "Brian Umberger (Order #28754527)" -> "... (Order #…)"."""
+    return re.sub(r"#\s*\w*\d\w*", "#…", text)
+
+
+# ---------------------------------------------------------------------------
 # Main Conversion Workflow
 # ---------------------------------------------------------------------------
 
@@ -1949,8 +2143,22 @@ def convert_single_pdf(
         if out_md.exists():
             md_content = out_md.read_text(encoding="utf-8")
             cleaned_content = cleanup_markdown_text(md_content)
+
+            # Store watermarks (e.g. "Name (Order #12345)" stamped on every page) that survived
+            # as their own lines are removed. Detection never raises.
+            watermark_removed: Dict[str, int] = {}
+            watermarks = detect_store_watermarks(pdf_path)
+            if watermarks:
+                try:
+                    cleaned_content, watermark_removed = remove_watermark_lines(cleaned_content, watermarks)
+                except Exception:
+                    watermark_removed = {}
+
             if cleaned_content != md_content:
                 out_md.write_text(cleaned_content, encoding="utf-8")
+            for watermark, places in watermark_removed.items():
+                unit = "place" if places == 1 else "places"
+                print(f"  🧹 Removed watermark: {format_watermark_for_console(watermark)} ({places} {unit})")
 
         if temp_raw_assets.exists():
             for f in temp_raw_assets.glob("*"):

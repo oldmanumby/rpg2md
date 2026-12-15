@@ -15,6 +15,7 @@ Put your PDFs in a folder, answer a few questions, and RPG2MD does the rest:
 - **Keeps tables and headings.** Tables become Markdown tables, and heading levels (`#`, `##`, `###`) come from the PDF's bookmarks, its heading numbers or its font sizes.
 - **Saves every image at full quality**, named with a running number and the heading above it (`001_combat_rules.png`), so they are easy to find.
 - **Writes a short caption for each image** as its alt-text, using a small built-in AI model or your own AI server.
+- **Removes store watermarks automatically.** Online shops often stamp each page with a line such as your name and order number. RPG2MD spots a line that repeats at the top or bottom of most pages and removes it from the Markdown, with no setting to turn on.
 - **Runs on your computer.** The AI models download once and everything runs offline after that. Nothing about your PDFs is ever uploaded.
 
 Each book gets its own folder (`_output/<BookName>/`) with the Markdown file and an `_assets/` folder of images, ready for Obsidian, Zed, a static site generator or a wiki.
@@ -231,6 +232,8 @@ _output/
         └── 003_ancient_red_dragon.png
 ```
 
+Store watermarks are removed automatically. When one is found and taken out, RPG2MD prints a line such as `🧹 Removed watermark: Brian Umberger (Order #…) (8 places)`.
+
 ---
 
 ## 🔍 Digital and scanned PDFs
@@ -419,6 +422,7 @@ RPG2MD leans on Docling's layout and heading analysis, so the Markdown is only a
 - **Glued-together words**: when a word is split across a line break, RPG2MD can't always tell a real hyphen from a line-break hyphen, and some PDFs have no space where one should be (`psionicsusing`, `youmold`).
 - **Complex tables**: tables with several header rows, merged cells or unusual layouts can come out broken, or be saved as an image.
 - **Table of contents**: a book's contents pages often come out as a jumbled table, especially two-column contents, with page numbers in the wrong cells. Most people delete the table of contents from the Markdown after converting, since the headings already give the book's structure.
+- **Watermarks on scanned PDFs**: store watermarks are found from the PDF's text. A scanned PDF without a text layer has no text to check, so its watermarks can't be detected and stay in the Markdown.
 - **False headings**: bold run-in labels and stat-block text (`Casting Time…`, `TRAITS`, `ACTIONS`) can be picked up as headings.
 - **Basic built-in captions**: SmolVLM is small, so its captions can be vague or wrong.
 - **It depends on the PDF**: results vary with how the PDF was made (digital export, scan, OCR, which tool produced it).
@@ -434,6 +438,7 @@ Docling does the heavy lifting: layout analysis, multi-column reading order, tab
 - **Automatic PDF type detection**: digital and scanned PDFs each go to the right model without you choosing.
 - **Self-contained book folders**: each PDF becomes `_output/<BookName>/` with its own `_assets/` folder and `.md` file.
 - **Numbered, meaningful image names** with captions as alt-text.
+- **Automatic store watermark removal**: a watermark line that repeats at the top or bottom of most pages, such as your name and order number, is removed from the Markdown.
 - **Heading levels** from bookmarks, heading numbers or font sizes, written at their true depth.
 - **A short wizard and presets** instead of dozens of Docling options, plus a one-time model screen so runs never stall on a silent download.
 
