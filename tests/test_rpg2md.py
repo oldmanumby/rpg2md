@@ -653,6 +653,12 @@ Here is an image:
         rpg2md.set_heading_mode("off")
 
 
+    def test_cleanup_markdown_text_unmapped_glyphs(self):
+        clean = rpg2md.cleanup_markdown_text
+        self.assertEqual(clean("| Introduction\x08\ufffd\ufffd\ufffd\ufffd | 5 |"), "| Introduction | 5 |")
+        self.assertEqual(clean("Back!\x08\ufffd\ufffd\ufffd6"), "Back! 6")
+        self.assertEqual(clean("a\x03b\x07c\td\n"), "abc\td\n")
+
     def test_cleanup_markdown_text(self):
         """Decode leaked HTML entities and drop soft hyphens, but not in code or table pipes."""
         clean = rpg2md.cleanup_markdown_text

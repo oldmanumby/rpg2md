@@ -1661,6 +1661,8 @@ def cleanup_markdown_text(content: str) -> str:
       inside table rows so the table stays valid.
     - Removes soft hyphens (U+00AD) left at line breaks, together with a stray space after
       them ("breakwa<U+00AD> ters" -> "breakwaters").
+    - Replaces runs of unmapped glyphs (U+FFFD, e.g. dot leaders) with a space and removes
+      stray control characters.
     """
     parts = []
     pos = 0
@@ -1679,7 +1681,14 @@ def cleanup_markdown_text(content: str) -> str:
         cleaned.append(m.group(0))
         pos = m.end()
     cleaned.append(re.sub(_SOFT_HYPHEN + r"[ \t]*", "", content[pos:]))
-    return "".join(cleaned)
+    content = "".join(cleaned)
+
+    # Glyphs the PDF font never mapped to text (often table-of-contents dot leaders) come
+    # out as runs of U+FFFD, mixed with stray control characters. Collapse each run to a
+    # single space and drop any remaining control characters (tabs and newlines are kept).
+    content = re.sub(r"[ \t]*[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]*(?:\ufffd[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]*)+[ \t]*", " ", content)
+    content = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", content)
+    return content
 
 
 # ---------------------------------------------------------------------------
