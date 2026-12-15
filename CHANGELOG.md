@@ -5,6 +5,40 @@ All notable changes to the RPG2MD project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-14
+
+A big simplification for end users: RPG2MD now works out which model each PDF needs, asks far fewer questions, and names every image the same way.
+
+### Added
+- **Automatic PDF type detection.** Each PDF is checked before conversion (up to 30 pages, spread through the book, with pypdfium2). A PDF counts as **Scanned** when most pages are page-sized images with no visible text: image-only pages, or an invisible OCR text layer (text render mode 3 or 7) over the page image. Everything else is **Digital**. Digital PDFs use Docling Layout & Tables (`modular`); scanned PDFs use Granite Docling v2 500M (`granite-v2`). Unreadable PDFs are treated as digital.
+- **Granite Docling v2 2B ("Rough scan")**, Docling preset `granite_docling_v2_2b`. When a scan is detected the wizard asks: Standard (faster) or Rough scan (slower, more accurate). `--pipeline granite-v2-2b` selects it from the command line.
+- **First-run model screen** listing the required models (Docling Layout & Tables, Granite Docling v2 500M, SmolVLM 256M) and the optional 2B model, with download now / download required + optional / download when needed / quit. Shown once (tracked with a `.first_run_done` marker file); afterward only a one-line note appears when a required model is missing. `--download-models` reopens the screen with each model marked Installed / Not downloaded. If no answer can be typed (no stdin), it acts as "download when needed".
+- **Hardware line** at startup (Apple Silicon with MLX, Apple Silicon GPU without MLX, CUDA GPU, or CPU only), and a warning before Rough scan on CPU-only computers.
+- **Captions on scanned PDFs**: built-in SmolVLM captions now also run on the Granite Docling v2 pipelines (Docling's picture-description step).
+- **Own AI server checks**: the wizard asks for the server address only (examples for Ollama `http://localhost:11434/v1` and oMLX `http://localhost:8000/v1`), checks that the server responds, reads its model list (`GET /v1/models`) and uses the only model or shows a numbered list. From the command line `--vlm-model` is optional when the server has one model.
+- **Summary screen** before each conversion: every file with its detected type (Digital / Scanned / Rough scan) and output folder, captions on/off, and whether images are kept. Press Enter to start.
+- **Heading-level cascade on Granite Docling v2 output**: PDF bookmarks (and, with `--headings`, heading numbering) now set heading levels on scanned PDFs too, through Docling's heading-hierarchy model after conversion. Without bookmarks, RPG2MD's heading-numbering rule runs, and if numbering isn't usable the levels Granite Docling read from the page are kept.
+- Unit tests for PDF type detection (with small generated PDFs), the model screen wording and choices, model cache checks, image numbering, caption cleanup, server model selection, presets and the new command line options.
+
+### Changed
+- **Image names**: every image starts with one running number for the whole book, then the heading above it: `001_img.png` (before the first heading), `002_combat_rules.png`, `003_ancient_red_dragon.png`. Numbers widen to 4+ digits when a book has over 999 images so sorting holds.
+- **Captions go into the alt-text** (`![A red dragon](_assets/004_ancient_red_dragon.png)`) instead of a separate paragraph after the image; leading filler such as "This is a map of" and model tokens are removed and captions are kept to `--vlm-words` (5) words. The picture class line Docling added on scanned PDFs ("Other") is no longer written.
+- **Wizard**: the caption question is now "Write a caption for each image?" (Yes, built-in (SmolVLM-256M) [default] / Use my own AI server (OpenAI-compatible) / No). "Keep images?" moved to Advanced. Advanced now holds only "Keep images?" and heading levels. "Use a saved preset?" is asked only when you have saved presets, and lists them with their descriptions. The overwrite question is asked only when a book's output folder already exists. "Save these settings as a preset?" is asked once, on the summary screen.
+- Images are always saved at 3.0x; tables always use TableFormer Accurate; device and thread count are picked automatically. `--scale`, `--table-mode`, `--device` and `--threads` still override them.
+- `--pipeline` now accepts `auto` (default), `modular`, `granite-v2` and `granite-v2-2b`.
+- `--vlm-url` and `--vlm-model` no longer have defaults (the old `http://127.0.0.1:8888/v1` and `Qwen2.5-VL-7B-Instruct-GGUF` were out of date). `--vlm local` without `--vlm-url` stops with an error that shows example addresses.
+- **Presets** store only the settings RPG2MD 2.0 uses (captions, AI server address and model, caption words, keep images, heading levels, scan setting). Older presets still load; unknown keys (pipeline, ocr, scale, naming_scheme, ...) are ignored with a one-line note. Your own presets in `presets/` are now git-ignored.
+- Model downloads fetch only weights, configs and tokenizers. Docling's own downloads for SmolVLM and Granite Docling v2 go through the same filter, so the standard SmolVLM repo's ~3 GB of unused ONNX files are no longer downloaded on non-MLX computers. Model cache checks now look for the weight files themselves rather than any snapshot folder.
+- `requirements.txt`: `mlx` and `mlx-vlm` install only on macOS arm64 (platform markers); `easyocr` and `ocrmac` were removed.
+- README rewritten for end users (install on Mac and other computers, first run, the wizard, detection, captions, image names, presets, command line reference, troubleshooting). AGENTS.md updated.
+
+### Removed
+- Granite Docling 258M (`--pipeline granite` / `vlm`) and its downloads.
+- The OCR engine menu and `--ocr`, `--ocr-scale` and `--force-ocr` (EasyOCR, Apple Vision, RapidOCR and Tesseract options). Scanned PDFs use Granite Docling v2 instead.
+- The pipeline, image scale, image naming, device, threads, table mode, table snapshot and page range questions from the wizard (`--table-images` and `--pages` remain on the command line).
+- `--naming-scheme` and `--custom-prefix`, and the `naming_scheme` / `custom_prefix` preset fields.
+- The built-in presets `default`, `digital_rulebook`, `vintage_scans` and `vintage_scans_v2`.
+
 ## [1.4.0] - 2026-12-08
 
 ### Added

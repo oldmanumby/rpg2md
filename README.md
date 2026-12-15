@@ -7,381 +7,415 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform: macOS / Linux / Windows](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)]()
 
-**RPG2MD** is an automated conversion tool built to transform tabletop roleplaying game (TTRPG) rulebooks, adventure modules, and supplements into clean, structured **GitHub-flavored Markdown**.
+**RPG2MD** turns tabletop roleplaying game (TTRPG) PDFs, such as rulebooks, adventure modules and supplements, into clean **GitHub-flavored Markdown**, with every image saved next to it.
 
-Powered by **Docling v2** and **IBM Granite Docling (258M VLM and v2 500M VLM)**, it solves the most common PDF conversion hurdles in tabletop gaming books:
-- **Self-Contained Book Folders**: Every converted PDF generates its own dedicated project folder (`_output/<DocName>/`) with `_assets/` and `<DocName>.md` for 100% portability (ideal for Obsidian, Zed, static site generators, and web publishing).
-- **Dual Pipeline Architecture**: Choose between the blazing-fast **Modular Pipeline** (for modern digital rulebooks) or the end-to-end **VLM Passover** via IBM Granite Docling (for tricky scans, warped pages, and complex visual sidebars). VLM Passover offers two models: the original **Granite Docling 258M** and the newer, more accurate **Granite Docling v2 500M** (runs on Apple Silicon via MLX).
-- **Preset Management System**: Save your customized wizard settings as named `.json` presets in `./presets/` and recall them instantly via wizard or CLI flag.
-- **Automated Model Preflight**: Built-in models (**Granite Docling 258M**, **Granite Docling v2 500M**, **SmolVLM**, **EasyOCR**) are automatically verified in `~/.cache/huggingface/hub/` and downloaded on-demand with visual status rather than pausing silently.
-- **Multi-Column Layout Preservation**: Accurately tracks reading flow across 2-column and 3-column layouts without jumping across gutters.
-- **Dynamic Image Naming**: Automatically names extracted images sequentially (`img_001.png`), with custom prefixes (`dnd5e_001.png`), or based on the **preceding section heading** (`combat_rules_001.png`, `ancient_red_dragon_001.png`).
-- **AI-Powered Image Descriptions (Alt-Text)**: Automatically generates concise 5-word Markdown image alt-text using built-in local models (**SmolVLM-256M**) or local Vision LLM endpoints (**Qwen2.5-VL**, **DeepSeek-OCR-2**).
-- **Multi-Engine OCR**: Seamlessly switch between Native Digital Text (0% error rate), **Apple Vision** (M2/M3 Neural Engine), **Docling RapidOCR**, **EasyOCR** (for vintage/weathered scans), and **Tesseract OCR**.
-- **Complex Table & Stat Block Parsing**: Uses IBM TableFormer and DocTags OTSL vocabulary for multi-line wrapped cells, spell progression charts, and monster stat blocks.
-- **Continuous Multi-Batch Conversion**: Interactive post-job continuation loop allows converting multiple PDFs or folders consecutively with retained or adjusted settings without restarting the script.
-- **Automatic Heading Levels**: Heading depth is chosen for each PDF automatically: from the PDF's bookmarks first, then from heading numbers (`3`, `3.2`, `3.2.1`), then from font sizes. If the result is still flat, a console warning says so. `--headings` and `--no-headings` override the choice.
-- **True Heading Depth**: When heading levels are on, headings are written at their real depth (`#` for level 1, `##` for level 2, and so on) instead of one level too deep.
-- **Level Normalization**: If the shallowest heading in a document is deeper than `#`, every heading is shifted up so the top one becomes `#`, keeping the gaps between levels.
-- **Cleaner Text**: HTML entities that leak into the text are decoded (`D&amp;D` → `D&D`), and leftover soft hyphens from line breaks are removed (a word split as `breakwa` + soft hyphen + ` ters` becomes `breakwaters`).
+Put your PDFs in a folder, answer a few questions, and RPG2MD does the rest:
+
+- **Checks each PDF for you.** Modern (digital) PDFs and scanned books are told apart automatically, and each goes to the model that suits it best. You don't need to know which is which.
+- **Keeps tables and headings.** Tables become Markdown tables, and heading levels (`#`, `##`, `###`) come from the PDF's bookmarks, its heading numbers or its font sizes.
+- **Saves every image at full quality**, named with a running number and the heading above it (`001_combat_rules.png`), so they are easy to find.
+- **Writes a short caption for each image** as its alt-text, using a small built-in AI model or your own AI server.
+- **Runs on your computer.** The AI models download once and everything runs offline after that. Nothing about your PDFs is ever uploaded.
+
+Each book gets its own folder (`_output/<BookName>/`) with the Markdown file and an `_assets/` folder of images, ready for Obsidian, Zed, a static site generator or a wiki.
 
 ---
 
-## 📁 Directory Structure
+## Contents
 
-```text
-rpg2md/
-├── _input/                   # Drop your PDF files here
-├── _output/                  # Generated self-contained project folders
-│   └── <DocName>/            # Dedicated book project folder
-│       ├── _assets/          # Isolated book assets (img_001.png, combat_001.png, ...)
-│       └── <DocName>.md      # Converted Markdown document
-├── presets/                  # Saved conversion presets (*.json)
-│   ├── digital_rulebook.json
-│   ├── vintage_scans.json
-│   └── vintage_scans_v2.json
-├── tests/                    # Automated unit tests
-│   └── test_rpg2md.py
-├── .venv/                    # Virtual environment
-├── requirements.txt          # Project dependencies
-├── rpg2md.py                 # Main conversion script
-├── LICENSE                   # MIT License
-├── CHANGELOG.md              # Release history
-└── README.md                 # Documentation & usage guide
-```
+- [Installation](#-installation)
+- [First run: the model screen](#-first-run-the-model-screen)
+- [Converting a PDF](#-converting-a-pdf)
+- [Digital and scanned PDFs](#-digital-and-scanned-pdfs)
+- [Image captions](#-image-captions)
+- [Image names](#-image-names)
+- [Presets](#-presets)
+- [Command line reference](#-command-line-reference)
+- [Troubleshooting](#-troubleshooting)
+- [Known issues & limitations](#-known-issues--limitations)
+- [Using RPG2MD with an AI assistant](#-using-rpg2md-with-an-ai-assistant)
 
 ---
 
-## 📦 Installation & Setup
+## 📦 Installation
 
-### 1. Prerequisites
-- **Python 3.10 or higher** (Python 3.12 recommended).
-- Git installed on your system.
+You need **Python 3.10 or newer** (3.12 recommended) and **Git**.
 
-> [!NOTE]
-> `pip install -r requirements.txt` installs everything needed for all conversion modes, including the OCR engines and the Granite Docling VLM stack (`docling[vlm,rapidocr]`, `transformers>=5.23`, and `mlx-vlm` on Apple Silicon). Be aware that **EasyOCR pulls in PyTorch (~2 GB)** even if you never use OCR. If you only need digital-text PDFs and want a lighter install, you can skip it by installing Docling alone:
-> ```bash
-> pip install "docling>=2.157.0,<3"
-> ```
-> Optional extras: **Tesseract OCR** requires the [Tesseract engine](https://github.com/tesseract-ocr/tesseract) installed at the system level (e.g. `brew install tesseract` on macOS or `apt install tesseract-ocr` on Debian/Ubuntu).
+### macOS and Linux
 
-### 2. Clone the Repository
 ```bash
-git clone https://github.com/your-username/rpg2md.git
+git clone https://github.com/oldmanumby/rpg2md.git
 cd rpg2md
-```
-
-### 3. Create a Virtual Environment & Install Dependencies
-
-#### On macOS & Linux:
-```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-#### On Windows:
+### Windows
+
 ```powershell
+git clone https://github.com/oldmanumby/rpg2md.git
+cd rpg2md
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-### 4. Apple Silicon MLX Acceleration (macOS, included)
-`requirements.txt` installs `mlx-vlm` (**0.8.1 or newer**, required for Granite Docling v2) automatically on Apple Silicon Macs. When `--device` is `auto` or `mps` and MLX is importable, both Granite pipelines run on MLX; otherwise they fall back to Hugging Face Transformers (CPU/CUDA). To install it manually into an existing environment:
-```bash
-pip install "mlx-vlm>=0.8.1" "transformers>=5.23.0,<6"
-```
+### What gets installed
 
-### 5. (Optional) Pre-download Built-in AI Models for Offline Use
-```bash
-./.venv/bin/python rpg2md.py --download-models
+- **All computers:** Docling (PDF layout, tables and the Granite Docling models) with PyTorch and Hugging Face Transformers.
+- **Apple Silicon Macs only:** MLX and `mlx-vlm`, which make scanned-PDF conversion and captions much faster. `requirements.txt` installs them only on Apple Silicon (macOS on arm64); other computers skip them automatically.
+
+### Computers without an Apple Silicon Mac
+
+RPG2MD works on Intel Macs, Windows and Linux too. It uses PyTorch instead of MLX:
+
+- **With an NVIDIA GPU:** install a CUDA build of PyTorch first (see [pytorch.org](https://pytorch.org/get-started/locally/)), then `pip install -r requirements.txt`. RPG2MD uses the GPU automatically.
+- **CPU only:** everything works, but scanned PDFs are slow, and **Rough scan** is very slow (RPG2MD warns you before it starts). On Linux you can save a few gigabytes by installing the CPU-only PyTorch build first:
+  ```bash
+  pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+  pip install -r requirements.txt
+  ```
+
+Each run starts with a line that says what RPG2MD found, for example:
+
+```text
+RPG2MD v2.0.0 | 🖥️  Hardware: Apple Silicon with MLX
+RPG2MD v2.0.0 | 🖥️  Hardware: CUDA GPU (NVIDIA GeForce RTX 4070)
+RPG2MD v2.0.0 | 🖥️  Hardware: CPU only (no GPU found, scanned PDFs will be slow)
 ```
-*(On Windows: `.\.venv\Scripts\python rpg2md.py --download-models`)*
 
 ---
 
-## 🚀 Quick Start
+## 🧩 First run: the model screen
 
-1. Drop your `.pdf` files into the `_input/` folder.
-2. Run the script:
+The first time you run RPG2MD, it lists the AI models it needs and asks when to download them:
+
+```text
+Before your first conversion, RPG2MD needs a few small AI models. They download once, are saved on this computer, and everything runs offline after that. Nothing about your PDFs is ever uploaded.
+
+Required
+  • Docling Layout & Tables: approx. 150 MB
+      For modern PDFs. Converts the headings, text, images, and tables on each page.
+
+  • Granite Docling v2 (500M): approx. 1.2 GB
+      For older PDFs. Scans the books for headings, text, images, and tables on each page.
+
+  • SmolVLM (256M): approx. 550 MB
+      For image captions. Writes a basic caption for each image.
+
+Optional
+  • Granite Docling v2 (2B): up to 6 GB
+      Slower but more accurate on rough, faded or crooked
+      scans. Downloaded only if you choose "Rough scan."
+
+  [1] Download required now (recommended)
+  [2] Download required + optional now
+  [3] Download each model when needed
+  [4] Quit
+
+Choice [DEFAULT=1]:
+```
+
+- **[1]** downloads the three required models now, so your first conversion starts right away.
+- **[2]** also downloads the optional Rough scan model.
+- **[3]** downloads each model the first time a conversion needs it.
+- **[4]** quits; the screen appears again next time.
+
+After that, RPG2MD only prints a one-line note if a required model is still missing. To see the screen again, with each model marked **Installed** or **Not downloaded**, run:
 
 ```bash
-./.venv/bin/python rpg2md.py
+python rpg2md.py --download-models
 ```
-*(On Windows: `.\.venv\Scripts\python rpg2md.py`)*
 
-> [!TIP]
-> Running the script with no arguments automatically launches the **Interactive Setup Wizard**. To run directly with a saved preset or CLI flags, pass arguments (e.g. `./.venv/bin/python rpg2md.py --preset digital_rulebook`).
+Models are saved in the standard Hugging Face cache (`~/.cache/huggingface/hub`, or wherever `HF_HOME` points).
 
 ---
 
-## 🧙 Interactive Setup Wizard
+## 🚀 Converting a PDF
+
+1. Put one or more PDFs in the `_input/` folder.
+2. Run RPG2MD with no options to start the setup wizard:
+   ```bash
+   python rpg2md.py
+   ```
+   (Use `./.venv/bin/python rpg2md.py` if the virtual environment isn't activated, or `.\.venv\Scripts\python rpg2md.py` on Windows.)
+3. Answer the questions. Press **Enter** to accept the default shown in each prompt.
+4. Find the result in `_output/<BookName>/`.
+
+### The setup wizard
+
+This is what the wizard looks like with one digital PDF and one scanned PDF in `_input/`:
 
 ```text
 ============================================================
-             RPG2MD - Interactive Setup Wizard              
+             RPG2MD - Interactive Setup Wizard
 ============================================================
 
 Select Wizard Mode:
 [1] Standard Setup (Essential settings)
 [2] Advanced Setup (More granular control)
-[3] Load a Saved Preset (from ./presets/)
-Choice [DEFAULT=1]: 
+Choice [DEFAULT=1]:
 
-Select Pipeline Engine:
-[1] Modular Pipeline (Fastest vector text + OCR; best for modern PDFs)
-[2] VLM Passover (End-to-end neural vision; best for complex/legacy/scans)
-[3] VLM Passover v2 (Granite Docling v2 500M; higher accuracy, MLX on Apple Silicon)
-Choice [DEFAULT=1]: 
+Checking 2 PDFs in _input/...
+  • Old_Module.pdf: Scanned
+  • Rulebook.pdf: Digital
 
-Image Resolution Scale:
-[1] 3.0x Higher Resolution
-[2] 2.0x Standard Resolution
-[3] 1.0x Lower-Resolution
-[4] Custom Scale Factor
-[5] Discard all images
-Choice [DEFAULT=1]: 
-   ↳ (If [4] Custom is chosen): Enter Custom Scale Factor [DEFAULT=3.0]: 
+Scanned PDF detected. Choose a scan setting:
+[1] Standard (faster)
+[2] Rough scan (slower, more accurate)
+Choice [DEFAULT=1]:
 
-Vision AI for Image Descriptions (Alt-Text):
-[1] SmolVLM-256M (Fastest built-in model)
-[2] Local LLM via Endpoint (e.g. Qwen2.5-VL)
-[3] None: Standard `![Image](link)`
-Choice [DEFAULT=1]: 
-   ↳ (If [2] Local LLM is chosen):
-       Local VLM Endpoint URL (e.g. http://127.0.0.1:8888/v1): 
-       Local Model ID (e.g. Qwen2.5-VL-7B-Instruct-GGUF): 
-       Max Words per Alt-Text [DEFAULT=5]: 
-
-OCR Engine:  (Shown for Standard Pipeline)
-[1] None (Digital text; fastest, most accurate for modern PDFs)
-[2] Docling Default (Built-in RapidOCR; good for majority of PDFs)
-[3] Apple Vision Framework (Neural Engine; better OCR accuracy)
-[4] EasyOCR (Built-in PyTorch; best for legacy PDFs/scans)
-[5] Tesseract OCR (Open source OCR engine)
-Choice [DEFAULT=1]: 
+Write a caption for each image?
+[1] Yes, built-in (SmolVLM-256M)
+[2] Use my own AI server (OpenAI-compatible)
+[3] No
+Choice [DEFAULT=1]:
 
 ------------------------------------------------------------
--- Advanced Settings (Only shown if [2] Advanced was chosen)
+-- Ready to Convert
 ------------------------------------------------------------
+  File        : Old_Module.pdf
+  Type        : Scanned
+  Output      : _output/Old_Module/
+  File        : Rulebook.pdf
+  Type        : Digital
+  Output      : _output/Rulebook/
+  Captions    : On (built-in SmolVLM)
+  Keep images : Yes
+
+Save these settings as a preset? (y/N):
+
+Press Enter to start (Ctrl+C to cancel)...
+```
+
+A few things only appear when they apply:
+
+- **Use a saved preset?** is the first question, but only once you have saved a preset (see [Presets](#-presets)).
+- **Scanned PDF detected** appears only when at least one PDF is a scan.
+- **Output already exists (...). Overwrite?** appears on the summary screen only when a book has been converted before. Answer **N** to skip those books.
+- **Advanced Setup** adds two questions after the caption question:
+
+```text
+------------------------------------------------------------
+-- Advanced Settings
+------------------------------------------------------------
+
+Keep images? (Y/n):
 
 Heading Levels (heading hierarchy):
 [1] Auto (levels from PDF bookmarks, else heading numbering, else font sizes)
 [2] Always on (Docling's own inference: bookmarks, numbering and font style)
 [3] Always off (flat ## headings)
-Choice [DEFAULT=1]: 
-
-Image Naming Scheme:
-[1] "img_001.png"
-[2] "<YourPrefix>_001.png"
-[3] "<PreviousHeading>_001.png"
-Choice [DEFAULT=1]: 
-   ↳ (If [2] Custom is chosen): Enter Custom Prefix [DEFAULT=img]: 
-
-Save snapshot images of tables as assets? (y/N): 
-
-Force full-page OCR across all pages? (y/N):  (Only shown if an OCR engine was selected)
-
-Page Range (e.g. '1-10', '5', or Enter for All) [DEFAULT=all]: 
-
-Table Recognition Mode:  (Standard Pipeline)
-[1] Accurate (IBM TableFormer; best for complex tables)
-[2] Fast (Grid matching)
-[3] None (Treat tables as text)
-Choice [DEFAULT=1]: 
-
-Compute Accelerator Device:
-[1] Auto (Detect Best Available)
-[2] Apple Silicon MPS (Metal Performance Shaders)
-[3] CPU
-Choice [DEFAULT=1]: 
-
-Worker CPU Threads [Auto Detected=??]: 
-
-Save these settings as a reusable preset? (y/N): 
-   ↳ (If 'y'): Enter Preset Name [DEFAULT=my_preset]: 
-   ↳ Enter Optional Description: 
-
-------------------------------------------------------------
--- Final Confirmation
--------------------------------------------------------------
-
-Overwrite existing files in _output/? (y/N): 
-
-============================================================
-Configuration complete! Starting conversion...
-============================================================
-  ✔ Finished 'Rulebook.pdf' in 14.2s | Pages: 12 | Images: 8
-  📁 Project  : _output/Rulebook/
-  📄 Markdown : _output/Rulebook/Rulebook.md
-  🖼️  Assets   : _output/Rulebook/_assets/
-
-============================================================
-🎉 All done! Successfully converted 1/1 document(s) in 14.2s.
-============================================================
-
-Do you wish to run another conversion? (y/N): 
-   ↳ (If 'y'): Use the same settings? (Y/n): 
+Choice [DEFAULT=1]:
 ```
 
----
+Everything else is picked for you: images are always saved at the highest quality (3x), tables always use the most accurate table model, and the compute device and number of CPU threads are detected automatically. You can still change these from the command line (see the [reference](#-command-line-reference)).
 
-## 💾 Preset Management System
+When a conversion finishes, RPG2MD asks whether you want to run another one, with the same settings or new ones.
 
-Save time on repeated conversions by creating named presets:
+### What you get
 
-### 1. Saving a Preset
-When you finish configuring your settings in the interactive wizard, answer `y` to:
 ```text
-Save these settings as a reusable preset? (y/N): y
-   ↳ Enter Preset Name [DEFAULT=my_preset]: dnd5e_custom
-   ↳ Enter Optional Description: High-res conversion for 5E adventure modules
-```
-Your settings will be saved to `./presets/dnd5e_custom.json`.
-
-### 2. Loading a Preset via Wizard
-Choose **`[3] Load a Saved Preset`** at the top of the wizard to pick from your list of saved presets.
-
-### 3. Loading a Preset via CLI (1-Click Run)
-Run directly from terminal without prompts:
-```bash
-./.venv/bin/python rpg2md.py --preset digital_rulebook
-./.venv/bin/python rpg2md.py --preset vintage_scans
-./.venv/bin/python rpg2md.py --preset vintage_scans_v2
-```
-
-### 4. Heading Levels in Presets
-The preset key `no_headings` accepts three values:
-
-| Value | Meaning |
-| :--- | :--- |
-| `"auto"` | Heading levels chosen automatically: PDF bookmarks, else heading numbering, else font sizes (the built-in presets use this). See below. |
-| `false` | Always on (same as `--headings`). |
-| `true` | Always off, flat `##` (same as `--no-headings`). |
-
-In **auto** mode each PDF is handled in this order, and the console prints which method was used:
-
-1. **PDF bookmarks** (`Bookmarks found: using heading levels`): the outline gives the levels.
-2. **Heading numbering** (`Heading numbering found (N of M headings numbered): using heading levels from numbers`): used when the PDF has no bookmarks and at least 5 of the items Docling labeled as headings, and at least 60% of them, start with a section number (`3`, `3.2`, `3.2.1`, or `Chapter 3` / `Appendix A`) at two or more depths. The number's depth sets the level (`3` is `#`, `3.2` is `##`, `3.2.1` is `###`). Numbers must also rise in document order, so a numbered list that Docling mislabeled as headings is not trusted. Only items already labeled as headings are looked at; list items and table rows are never promoted. A heading without a number takes the level that its font size maps to on the numbered headings, or the previous heading's level if there is no match.
-3. **Font sizes** (`No usable heading numbering: using font-size heading levels`): Docling's font-style inference, for PDFs with neither bookmarks nor enough numbering.
-
-**Level normalization**: once the levels are decided, by any method (including `--headings`), RPG2MD shifts every heading up by the same amount so the shallowest heading in the document becomes `#`. Relative gaps are kept (levels 3, 5, 6 become 1, 3, 4), so two levels that the PDF kept apart stay apart. Nothing moves when the shallowest heading is already `#`. Explicit flat output (`--no-headings`) is not touched.
-
-If the result is flat (five or more headings, all on one level) auto mode writes flat `##` headings and prints a warning that suggests `--headings` or `--no-headings`.
-
-Older presets that store `true` or `false` keep working unchanged. A `--headings` or `--no-headings` flag on the command line overrides the preset.
-
----
-
-## 🛠️ Command Line Interface (CLI) Reference
-
-```bash
-./.venv/bin/python rpg2md.py [OPTIONS]
-```
-
-| Flag | Type / Choices | Default | Description |
-| :--- | :--- | :---: | :--- |
-| `-i`, `--interactive` | *flag* | `False` | Explicitly launch the interactive wizard. |
-| `-v`, `--version` | *flag* | — | Show program version number and exit. |
-| `--preset <name>` | *string* | `None` | Load settings from a named preset in `./presets/`. |
-| `--download-models` | *flag* | `False` | Download all built-in AI models to local cache and exit. |
-| `--file <filename>` | *string* | `None` | Process only a specific PDF in `_input/`. |
-| `--pages <range>` | *string* | `None` | Page range to convert (e.g. `--pages 1-10` or `--pages 5`). |
-| `--pipeline` | `modular` \| `granite` \| `granite-v2` \| `vlm` | `modular` | `modular` uses fast vector parsing + TableFormer; `granite` (alias `vlm`) uses IBM Granite Docling 258M VLM; `granite-v2` uses IBM Granite Docling v2 500M VLM (MLX on Apple Silicon, Transformers elsewhere). |
-| `--overwrite` | *flag* | `False` | Overwrite existing `.md` files and asset folders. |
-| `--scale <float>` | *float* | `3.0` | Image extraction resolution scale (1.0× to 4.0×). |
-| `--no-images` | *flag* | `False` | Disable image/map extraction entirely (text and tables only). |
-| `--naming-scheme` | `sequential` \| `custom` \| `heading` | `sequential` | `heading` dynamically names images after the preceding section header (e.g. `combat_rules_001.png`). |
-| `--custom-prefix` | *string* | `img` | Custom prefix if `--naming-scheme custom` is selected. |
-| `--vlm` | `smolvlm` \| `local` \| `none` | `smolvlm` | Vision AI model for Markdown alt-text descriptions. |
-| `--vlm-url` | *string* | `http://127.0.0.1:8888/v1` | OpenAI-compatible API URL for local vision inference. |
-| `--vlm-model` | *string* | `Qwen2.5-VL-7B-Instruct-GGUF` | Model name for local vision inference. |
-| `--vlm-words` | *integer* | `5` | Maximum word count for generated image alt-text. |
-| `--ocr` | `none` \| `docling` \| `apple` \| `easyocr` \| `tesseract` | `none` | OCR backend engine (for Modular pipeline). |
-| `--ocr-scale` | *float* | `3.0` | Raster upscaling factor before OCR processing. |
-| `--force-ocr` | *flag* | `False` | Force full-page raster OCR across every page. |
-| `--table-mode` | `accurate` \| `fast` \| `none` | `accurate` | `accurate` uses IBM TableFormer for multi-column wrapped stat blocks. |
-| `--table-images` | *flag* | `False` | Save cropped visual snapshot PNGs of tables. |
-| `--headings` | *flag* | `False` | Force Docling's heading hierarchy inference on, with headings written at Docling's true level (`#` × level, so a level-1 heading is `#`). Overrides the automatic heading-level detection. |
-| `--no-headings` | *flag* | `False` | Force heading hierarchy inference off (flat `##` headings). Overrides the automatic heading-level detection. When neither flag is given, heading levels are **automatic**: PDF bookmarks first, then heading numbering (`3`, `3.2`, `3.2.1`), then font sizes, with a warning if the result is still flat. Each document prints a one-line note saying which method was used, e.g. `Bookmarks found: using heading levels`. See [Heading Levels in Presets](#4-heading-levels-in-presets). |
-| `--device` | `auto` \| `mps` \| `cpu` \| `cuda` | `auto` | Compute device (`mps` for Apple Silicon GPU, `cuda` for NVIDIA GPU, `cpu` for generic CPU). The Granite pipelines use MLX when this is `auto` or `mps` and `mlx-vlm` is installed. |
-| `--threads` | *integer* | *Auto* | CPU worker threads (auto-detects hardware topology). |
-
----
-
-## 🧪 Running Automated Unit Tests
-
-```bash
-./.venv/bin/python -m unittest discover -s tests -p "test_*.py" -v
+_output/
+└── Rulebook/
+    ├── Rulebook.md
+    └── _assets/
+        ├── 001_img.png
+        ├── 002_combat_rules.png
+        └── 003_ancient_red_dragon.png
 ```
 
 ---
 
-## 📖 Common Conversion Recipes
+## 🔍 Digital and scanned PDFs
 
-### 1. Modern Digital Books (Fastest Execution)
-```bash
-./.venv/bin/python rpg2md.py --preset digital_rulebook
-```
+Before converting, RPG2MD checks each PDF (up to 30 pages, spread through the book):
 
-### 2. End-to-End Neural Vision on Weathered Scans (Granite Docling VLM)
-```bash
-./.venv/bin/python rpg2md.py --preset vintage_scans
-```
+- **Scanned:** most pages are a full-page picture with no visible text. That covers plain scans (pictures only) and scans that were run through OCR, which adds an invisible text layer on top of the page picture.
+- **Digital:** everything else, such as PDFs exported from a layout program, even when they have full-page background art behind the text.
 
-### 3. Higher-Accuracy Neural Vision (Granite Docling v2 500M)
-```bash
-./.venv/bin/python rpg2md.py --preset vintage_scans_v2
-# or without a preset:
-./.venv/bin/python rpg2md.py --pipeline granite-v2 --naming-scheme heading --vlm none
-```
+| Detected type | Model used | Notes |
+|---|---|---|
+| Digital | Docling Layout & Tables | Reads the PDF's own text, so it is fast and exact. |
+| Scanned (Standard) | Granite Docling v2 (500M) | Reads the page pictures. Ignores any OCR text layer, which is often poor. |
+| Rough scan | Granite Docling v2 (2B) | Slower but more accurate on rough, faded or crooked scans. Up to 6 GB download. |
 
-### 4. Heading-Based Image Naming
-Names all artwork after the section it appears under (e.g. `combat_rules_001.png`, `ancient_red_dragon_001.png`):
-```bash
-./.venv/bin/python rpg2md.py --naming-scheme heading
-```
+A scanned PDF uses **Standard** unless you choose **Rough scan** in the wizard (or save it in a preset). To skip the detection and use one model for every PDF in a run, use `--pipeline`:
 
-### 5. Convert a Specific Chapter or Page Range (e.g. Pages 10 to 25)
 ```bash
-./.venv/bin/python rpg2md.py --file "Rulebook.pdf" --pages 10-25
-```
-
-### 6. Apple Silicon Neural OCR (macOS)
-```bash
-./.venv/bin/python rpg2md.py --ocr apple --scale 3.0
-```
-
-### 7. Local Vision AI for Fantasy Image Alt-Text (Qwen2.5-VL)
-```bash
-./.venv/bin/python rpg2md.py --vlm local --vlm-model "Qwen2.5-VL-7B-Instruct-GGUF" --vlm-words 5
+python rpg2md.py --pipeline modular        # Docling Layout & Tables for every PDF
+python rpg2md.py --pipeline granite-v2     # Granite Docling v2 (500M) for every PDF
+python rpg2md.py --pipeline granite-v2-2b  # Granite Docling v2 (2B), "Rough scan", for every PDF
 ```
 
 ---
 
-## 🧠 OCR & Vision Models: Architecture & Cache Guide
+## 🖼️ Image captions
 
-| Engine / Model | Type | Cache Location | How It Is Managed |
-| :--- | :--- | :--- | :--- |
-| **IBM Granite Docling (258M)** | End-to-End Vision Model (~0.5 GB) | `~/.cache/huggingface/hub/models--ibm-granite--granite-docling-258M/` | Verified & downloaded on first run via `huggingface_hub`. |
-| **IBM Granite Docling (258M MLX)** | Apple Silicon build of the 258M model (~0.6 GB) | `~/.cache/huggingface/hub/models--ibm-granite--granite-docling-258M-mlx/` | Downloaded instead of the 258M weights when MLX is available. |
-| **IBM Granite Docling v2 (500M)** | End-to-End Vision Model, DocLang output (~1.2 GB) | `~/.cache/huggingface/hub/models--ibm-granite--granite-docling-v2-500m/` | Verified & downloaded on first `granite-v2` run via `huggingface_hub`; the same weights serve MLX and Transformers. |
-| **SmolVLM-256M** | Compact Vision Model | `~/.cache/huggingface/hub/models--HuggingFaceTB--SmolVLM-256M-Instruct/` | Verified & downloaded on first run for image alt-text. |
-| **Docling Layout Heron** | CNN Layout Detector | `~/.cache/huggingface/hub/models--docling-project--docling-layout-heron/` | Auto-cached by Docling for multi-column parsing. |
-| **EasyOCR** | PyTorch (CRAFT + ResNet) | `~/.EasyOCR/model/` | PyTorch neural network weights for legacy scans. |
-| **Tesseract OCR** | Open Source OCR Engine | System binaries (`tesseract`) | Standard OCR engine for non-scanned layout text. |
-| **Apple Vision (`ocrmac`)** | macOS Native Framework | **0 MB** (Built into macOS) | Native Apple Silicon Neural Engine execution. |
-| **DeepSeek-OCR-2 / Qwen2.5-VL** | Frontier VLM (GGUF) | User-managed endpoint | Served locally via **LM Studio / Unsloth / `llama-server`** at `http://127.0.0.1:8888/v1`. |
+Captions are written into each image's Markdown alt-text, for example `![Ancient red dragon breathing fire](_assets/004_ancient_red_dragon.png)`. They are kept to 5 words or less.
 
-### Granite Docling v2 (500M) & Apple Silicon MLX Notes
+**Yes, built-in (SmolVLM-256M)** is the default. It works offline with nothing to set up, on digital and scanned PDFs alike. It is a small model, so its captions are basic.
 
-- **What it is:** the second-generation Granite Docling VLM from IBM (released Nov 30, 2026). It converts each page into **DocLang**, a markup that keeps every element's type, bounding box and reading order, which Docling then exports to Markdown. It is more accurate than the 258M model, especially on dense pages, small print, tables, and non-English text. See the [announcement](https://huggingface.co/blog/ibm-granite/granite-docling-v2-compact-vision-language-models) and the [model card](https://huggingface.co/ibm-granite/granite-docling-v2-500m).
-- **Requirements:** Docling **2.155.0 or newer** (this repo pins 2.157+), `transformers>=5.23.0`, and on Apple Silicon `mlx-vlm>=0.8.1`. All three are in `requirements.txt`.
-- **Engine selection:** with `--device auto` or `mps`, `mlx` and `mlx-vlm` importable, RPG2MD runs the model on **MLX**; otherwise it falls back to **Transformers** (including `--device cpu`).
-- **Model sizes:** Granite Docling 258M ≈ 0.5 GB, 258M MLX ≈ 0.6 GB, Granite Docling v2 500M ≈ 1.2 GB. (The larger v2 2B model is not exposed by RPG2MD.)
-- **Reference timing (M2 Max, 64 GB, 2 scan-style pages, model load included):** about 13 s with 258M on MLX and about 16-18 s with v2 500M on MLX. Your results will vary with page density and scale.
-- **Output:** the Markdown, heading-based image naming and `_assets/` handling work the same as with the other pipelines.
+**Use my own AI server (OpenAI-compatible)** sends each image to an AI server you run, for better captions. The wizard asks for the server address only:
+
+```text
+Write a caption for each image?
+[1] Yes, built-in (SmolVLM-256M)
+[2] Use my own AI server (OpenAI-compatible)
+[3] No
+Choice [DEFAULT=1]: 2
+   ↳ The model must be able to read images (a vision model).
+   ↳ Examples: http://localhost:11434/v1 (Ollama), http://localhost:8000/v1 (oMLX)
+   ↳ AI server address: http://localhost:11434/v1
+
+Choose the model to use for captions:
+[1] llama3.2:3b
+[2] qwen2.5vl:7b
+Choice [DEFAULT=1]: 2
+  ✔ Server responded. Using model: qwen2.5vl:7b
+```
+
+RPG2MD checks right away that the server responds, then asks it which models it has. If there is only one, it is used without asking. If the server can't be reached, you can try another address or fall back to the built-in captions.
+
+Common addresses:
+
+| Server | Address |
+|---|---|
+| Ollama | `http://localhost:11434/v1` |
+| oMLX | `http://localhost:8000/v1` |
+| LM Studio | `http://localhost:1234/v1` |
+
+From the command line:
+
+```bash
+python rpg2md.py --vlm local --vlm-url http://localhost:11434/v1
+python rpg2md.py --vlm local --vlm-url http://localhost:11434/v1 --vlm-model qwen2.5vl:7b   # when the server has several models
+```
+
+**No** leaves captions out. Images still get a plain `RPG Illustration` alt-text.
+
+---
+
+## 🏷️ Image names
+
+Every image name starts with one running number for the whole book, followed by the heading the image appears under:
+
+```text
+001_img.png                  (an image before the first heading)
+002_combat_rules.png
+003_combat_rules.png
+004_ancient_red_dragon.png
+```
+
+The number never restarts, so the files sort in the order they appear in the book and each image has its own number to look up. Books with more than 999 images get four-digit numbers (`0001_...`) so the sorting still works.
+
+---
+
+## 💾 Presets
+
+A preset saves your wizard answers so you can reuse them.
+
+- **Saving:** on the summary screen, answer **y** to **Save these settings as a preset?**, then give it a name and an optional description. It is saved as `presets/<name>.json`.
+- **Using in the wizard:** once you have a preset, the wizard starts with **Use a saved preset?** and lists your presets with their descriptions. Pick one to skip straight to the summary screen.
+- **Using from the command line:**
+  ```bash
+  python rpg2md.py --preset my_preset
+  ```
+  Options you add on the command line override the preset.
+
+A preset stores the caption choice (and your AI server address and model), the caption length, whether images are kept, the heading-level setting and the scan setting (Standard or Rough scan). Presets from RPG2MD 1.x still load. Settings that no longer exist (such as the pipeline, OCR engine, image scale or naming scheme) are ignored, with a one-line note.
+
+---
+
+## 🛠️ Command line reference
+
+Running `rpg2md.py` with no options starts the wizard. With options, it converts right away without asking questions.
+
+| Option | Default | What it does |
+|---|---|---|
+| `-h`, `--help` | | Show the help and exit. |
+| `-v`, `--version` | | Show the version and exit. |
+| `-i`, `--interactive` | | Start the setup wizard (also starts when no options are given). |
+| `--preset NAME` | | Load settings from a preset you saved in `presets/`. |
+| `--download-models` | | Show the model download screen (each model marked Installed / Not downloaded) and exit. |
+| `--file NAME` | all PDFs | Convert one PDF from `_input/` (or a full path). |
+| `--pages RANGE` | all | Pages to convert: `10-25`, `5` or `all`. |
+| `--overwrite` | off | Convert again even if the book is already in `_output/`. |
+| `--pipeline` | `auto` | `auto` (detect each PDF), `modular` (Docling Layout & Tables), `granite-v2` (Granite Docling v2 500M) or `granite-v2-2b` (Granite Docling v2 2B, Rough scan). |
+| `--scale` | `3.0` | Image resolution scale. 3.0 is the highest quality. |
+| `--no-images` | off | Don't keep images. |
+| `--vlm` | `smolvlm` | Captions: `smolvlm` (built-in), `local` (your own AI server) or `none`. |
+| `--vlm-url URL` | | Your AI server address for `--vlm local`, e.g. `http://localhost:11434/v1`. |
+| `--vlm-model ID` | auto | Model on your AI server. Picked automatically when the server has only one. |
+| `--vlm-words N` | `5` | Maximum words per caption. |
+| `--table-mode` | `accurate` | Table model for digital PDFs: `accurate`, `fast` or `none`. |
+| `--table-images` | off | Also save a picture of each table. |
+| `--headings` | | Force heading levels on (Docling's full inference). |
+| `--no-headings` | | Force flat `##` headings. |
+| `--device` | `auto` | Compute device: `auto`, `mps`, `cpu` or `cuda`. |
+| `--threads N` | CPU cores − 2 | Number of CPU worker threads. |
+
+Examples:
+
+```bash
+# Every PDF in _input/, with automatic detection and built-in captions
+python rpg2md.py
+
+# One book, pages 10 to 25, converted again
+python rpg2md.py --file "Rulebook.pdf" --pages 10-25 --overwrite
+
+# No captions and flat ## headings
+python rpg2md.py --vlm none --no-headings
+```
+
+### Heading levels
+
+By default heading levels are automatic for each PDF: the PDF's bookmarks first, then heading numbers (`3`, `3.2`, `3.2.1`, or `Chapter 3`), then font sizes. Scanned PDFs have no font sizes to go on, so when they have no bookmarks or heading numbers, RPG2MD keeps the levels Granite Docling read from the page. Afterward, all headings are shifted up so the top one is `#`. A line starting with 🔖 in the console says which method was used. If the result is flat (every heading on one level), flat `##` headings are written and the console says so; try `--headings` or `--no-headings`.
+
+---
+
+## 🩺 Troubleshooting
+
+**"No PDF files found in '_input/'"**
+Put your PDFs in the `_input/` folder inside the RPG2MD folder, or pass a full path with `--file`.
+
+**A book was skipped ("already converted")**
+Its output folder already exists. Answer **y** to the overwrite question in the wizard, or add `--overwrite`.
+
+**A model download failed or stopped**
+Check your internet connection and run `python rpg2md.py --download-models` to see which models are missing and download them again. Downloads pick up where they left off.
+
+**A digital PDF came out as "Scanned" (or the other way round)**
+Override the detection with `--pipeline modular` (digital) or `--pipeline granite-v2` (scanned).
+
+**"Couldn't reach" my AI server**
+Make sure the server is running and the address ends in `/v1`, for example `http://localhost:11434/v1` for Ollama or `http://localhost:8000/v1` for oMLX. The model you pick must be a vision model that can read images.
+
+**"The AI server has several models"**
+From the command line, choose one with `--vlm-model`. The wizard shows a numbered list instead.
+
+**Scanned PDFs are very slow**
+Check the hardware line at the start of the run. On a computer with no GPU ("CPU only"), Granite Docling runs on the processor, which can take a minute or more per page, and Rough scan takes several minutes per page. On an Apple Silicon Mac, make sure MLX was installed (the line should say "Apple Silicon with MLX").
+
+**The heading levels look wrong**
+Try `--headings` to force Docling's full heading inference, or `--no-headings` for flat `##` headings.
+
+**Captions are odd or cut short**
+The built-in SmolVLM model is small and captions are limited to 5 words. For better captions, use your own AI server with a larger vision model, or raise `--vlm-words`.
+
+---
+
+## ⚠️ Known issues & limitations
+
+RPG2MD leans on Docling's layout and heading analysis, so the Markdown is only as good as what the PDF gives it. Please check the output before you rely on it.
+
+- **Heading levels without bookmarks or numbers**: levels guessed from font size are often right for the top levels, but deeper levels (H3 to H6) can end up lumped together. Scanned PDFs often come out flat for the same reason.
+- **Glued-together words**: when a word is split across a line break, RPG2MD can't always tell a real hyphen from a line-break hyphen, and some PDFs have no space where one should be (`psionicsusing`, `youmold`).
+- **Complex tables**: tables with several header rows, merged cells or unusual layouts can come out broken, or be saved as an image.
+- **False headings**: bold run-in labels and stat-block text (`Casting Time…`, `TRAITS`, `ACTIONS`) can be picked up as headings.
+- **Basic built-in captions**: SmolVLM is small, so its captions can be vague or wrong.
+- **It depends on the PDF**: results vary with how the PDF was made (digital export, scan, OCR, which tool produced it).
 
 ---
 
@@ -389,57 +423,42 @@ Names all artwork after the section it appears under (e.g. `combat_rules_001.png
 
 ### Docling is powerful on its own. What does RPG2MD add?
 
-Docling does the heavy lifting: layout analysis, multi-column reading order, OCR, table and stat-block parsing, and the Granite Docling VLM pipeline are all Docling features. RPG2MD switches them on, tunes them for tabletop books, and wraps them in a workflow:
+Docling does the heavy lifting: layout analysis, multi-column reading order, table parsing and the Granite Docling models are all Docling features. RPG2MD tunes them for tabletop books and wraps them in a simple workflow:
 
-- **Self-contained book folders**: each PDF becomes `_output/<DocName>/` with its own `_assets/` folder and `.md`, ready for Obsidian, Zed, or a static site. Docling on its own writes output wherever it is pointed.
-- **Meaningful image names**: extracted images are named after the heading they appear under (e.g. `ancient_red_dragon_001.png`) instead of generic names.
-- **Wizard and presets**: an interactive wizard plus saved presets (Digital Rulebook, Vintage Scans) replace dozens of Docling flags.
-- **Model preflight**: required models are checked and downloaded up front with visible status, so runs don't stall silently.
-- **Concise alt-text**: short image descriptions from SmolVLM or a local vision model endpoint.
-- **Batch loop**: convert several PDFs or folders in a row without restarting.
-
-In short, RPG2MD is a convenience layer built for RPG books rather than a different converter. Docling's own CLI can produce similar Markdown, but with more configuration and less organized output.
+- **Automatic PDF type detection**: digital and scanned PDFs each go to the right model without you choosing.
+- **Self-contained book folders**: each PDF becomes `_output/<BookName>/` with its own `_assets/` folder and `.md` file.
+- **Numbered, meaningful image names** with captions as alt-text.
+- **Heading levels** from bookmarks, heading numbers or font sizes, written at their true depth.
+- **A short wizard and presets** instead of dozens of Docling options, plus a one-time model screen so runs never stall on a silent download.
 
 ---
 
-## ⚠️ Known Issues & Limitations
+## 🤖 Using RPG2MD with an AI assistant
 
-RPG2MD leans on Docling's layout and heading analysis, so the Markdown is only as good as what the PDF gives it. Please check the output before you rely on it. A few things you may run into:
+AI coding assistants can run RPG2MD for you. Point the assistant at [AGENTS.md](AGENTS.md), which tells it how to use the virtual environment, avoid the interactive wizard, and check the result. A sample request:
 
-- **Heading levels without bookmarks or numbers**: if a PDF has no bookmarks and its headings aren't numbered, the levels are guessed from font size. That guess is often right for the top levels, but deeper levels (H3 to H6) can end up lumped together on one level.
-- **Glued-together words**: when a word is split across a line break, RPG2MD can't always tell a real hyphen from a line-break hyphen, and some PDFs have no space at all where one should be. You may see things like `psionicsusing` or `youmold`.
-- **Complex tables**: tables with several header rows, merged cells or unusual layouts can come out broken.
-- **False headings**: bold run-in labels and stat-block text (for example `Casting Time…`, `TRAITS`, `ACTIONS`) can be picked up as headings.
-- **It depends on the PDF**: results vary with how the PDF was made (digital export, scanned, OCR'd, which tool produced it).
-
-If the heading levels look wrong, try `--headings` to force Docling's full heading inference or `--no-headings` to keep flat `##` headings. After levels are chosen, RPG2MD shifts them up so the shallowest heading in the document is `#`, but it keeps the gaps between levels. So if the shallowest heading is already `#` and a later heading sits on level 4, that heading stays `####`.
-
----
-
-## 🤖 Using rpg2md with an AI Assistant
-
-AI coding assistants can run rpg2md for you. Point the assistant at [AGENTS.md](AGENTS.md), which tells it how to use the virtual environment, avoid the interactive wizard, and check the result. Two sample requests you can paste:
-
-> Convert the PDFs in `_input` to Markdown with the `digital_rulebook` preset. Don't use the wizard, and don't download any models without asking me.
+> Convert pages 10 to 25 of `_input/Rulebook.pdf` to Markdown with flat `##` headings. Don't use the wizard, and don't download any models without asking me.
 
 ```bash
-./.venv/bin/python rpg2md.py --preset digital_rulebook
+./.venv/bin/python rpg2md.py --file "Rulebook.pdf" --pages 10-25 --no-headings
 ```
 
-> Convert pages 10 to 25 of `_input/Rulebook.pdf`, name images after their headings, and keep flat `##` headings.
+---
+
+## 🧪 Running the tests
 
 ```bash
-./.venv/bin/python rpg2md.py --file "Rulebook.pdf" --pages 10-25 --naming-scheme heading --no-headings
+python -m unittest discover -s tests
 ```
 
 ---
 
 ## 🤝 Contributing
 
-Contributions, issues, and feature requests are welcome! Feel free to check the [issues page](https://github.com/oldmanumby/rpg2md/issues).
+Contributions, issues, and feature requests are welcome! See the [issues page](https://github.com/oldmanumby/rpg2md/issues).
 
 ---
 
 ## 📄 License
 
-This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file for details.
+This project is licensed under the **MIT License**. See the [LICENSE](LICENSE) file for details.
