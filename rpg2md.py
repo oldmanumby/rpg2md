@@ -49,6 +49,27 @@ logging.getLogger("torch").setLevel(logging.ERROR)
 logging.getLogger("docling").setLevel(logging.ERROR)
 logging.getLogger("urllib3").setLevel(logging.ERROR)
 
+# Friendly exit if RPG2MD is started outside its virtual environment
+try:
+    import docling  # noqa: F401
+except ModuleNotFoundError:
+    if os.name == "nt":
+        _activate, _venv_py = r".venv\Scripts\activate", r".\.venv\Scripts\python rpg2md.py"
+    else:
+        _activate, _venv_py = "source .venv/bin/activate", "./.venv/bin/python rpg2md.py"
+    if (BASE_DIR / ".venv").is_dir():
+        print(
+            "RPG2MD can't find Docling because its virtual environment isn't active.\n"
+            f"Run this first (once per terminal window):  {_activate}\n"
+            f"Or start RPG2MD with:  {_venv_py}"
+        )
+    else:
+        print(
+            "RPG2MD can't find Docling. Follow the Installation steps in README.md\n"
+            "to create the virtual environment and install the requirements."
+        )
+    sys.exit(1)
+
 # Docling Imports
 from docling.datamodel.base_models import InputFormat
 from docling.datamodel.pipeline_options import (

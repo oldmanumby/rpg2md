@@ -135,13 +135,18 @@ Models are saved in the standard Hugging Face cache (`~/.cache/huggingface/hub`,
 ## 🚀 Converting a PDF
 
 1. Put one or more PDFs in the `_input/` folder.
-2. Run RPG2MD with no options to start the setup wizard:
+2. Open a terminal in the `rpg2md` folder and turn on the virtual environment. Do this **every time you open a new terminal window**:
+   ```bash
+   source .venv/bin/activate
+   ```
+   (On Windows: `.venv\Scripts\activate`.) Your prompt now starts with `(.venv)`.
+3. Run RPG2MD with no options to start the setup wizard:
    ```bash
    python rpg2md.py
    ```
-   (Use `./.venv/bin/python rpg2md.py` if the virtual environment isn't activated, or `.\.venv\Scripts\python rpg2md.py` on Windows.)
-3. Answer the questions. Press **Enter** to accept the default shown in each prompt.
-4. Find the result in `_output/<BookName>/`.
+   Skipped step 2? Run `./.venv/bin/python rpg2md.py` instead (Windows: `.\.venv\Scripts\python rpg2md.py`).
+4. Answer the questions. Press **Enter** to accept the default shown in each prompt.
+5. Find the result in `_output/<BookName>/`.
 
 ### The setup wizard
 
