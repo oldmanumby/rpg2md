@@ -1880,6 +1880,195 @@ def remove_watermark_lines(content: str, watermarks: List[str]) -> Tuple[str, Di
     return "\n".join(line for line, k in zip(lines, keep) if k), removed
 
 
+def _text_object_text(obj, textpage) -> str:
+    """The text of one PDF text object (read as UTF-16LE through PDFium)."""
+    import ctypes
+    import pypdfium2.raw as pdfium_c
+
+    n = pdfium_c.FPDFTextObj_GetText(obj.raw, textpage.raw, None, 0)
+    if n <= 2:
+        return ""
+    buf = (ctypes.c_ushort * (n // 2 + 1))()
+    pdfium_c.FPDFTextObj_GetText(obj.raw, textpage.raw, buf, n)
+    return bytes(buf)[:n - 2].decode("utf-16-le", "replace")
+
+
+def _find_watermark_objects(page, watermarks: set) -> List[Any]:
+    """Top-level text objects on a page whose text is exactly a watermark and that sit wholly
+    inside the top or bottom edge strip."""
+    import pypdfium2.raw as pdfium_c
+
+    width, height = page.get_size()
+    strip = height * WATERMARK_EDGE_FRACTION
+    found: List[Any] = []
+    textpage = page.get_textpage()
+    try:
+        for obj in page.get_objects(max_depth=1):
+            if obj.level != 0 or obj.type != pdfium_c.FPDF_PAGEOBJ_TEXT:
+                continue
+            if _normalize_ws(_text_object_text(obj, textpage)) not in watermarks:
+                continue
+            _, bottom, _, top = obj.get_bounds()
+            if top <= strip or bottom >= height - strip:
+                found.append(obj)
+    finally:
+        textpage.close()
+    return found
+
+
+def make_pdf_without_watermark_objects(
+    pdf_path: Path, watermarks: List[str], dest: Path
+) -> Dict[str, int]:
+    """Write a copy of the PDF to dest with the watermark text objects removed from every page.
+
+    The original PDF is only read. Returns the number of pages each watermark was removed from
+    (empty if nothing was removed), plus the bounds of the removed objects per page (1-based).
+    Raises on failure; callers fall back to the original PDF and text-only removal.
+    """
+    import pypdfium2
+
+    targets = {_normalize_ws(w) for w in watermarks if _normalize_ws(w)}
+    pages_per_watermark: Dict[str, int] = {}
+    boxes_by_page: Dict[int, List[Tuple[float, float, float, float]]] = {}
+    if not targets:
+        return pages_per_watermark, boxes_by_page
+    doc = pypdfium2.PdfDocument(str(pdf_path))
+    try:
+        for idx in range(len(doc)):
+            page = doc[idx]
+            try:
+                victims = _find_watermark_objects(page, targets)
+                if not victims:
+                    continue
+                textpage = page.get_textpage()
+                try:
+                    labels = [_normalize_ws(_text_object_text(o, textpage)) for o in victims]
+                finally:
+                    textpage.close()
+                bounds = [tuple(o.get_bounds()) for o in victims]
+                for obj in victims:
+                    page.remove_obj(obj)
+                    try:
+                        obj.close()
+                    except Exception:
+                        pass
+                page.gen_content()
+                boxes_by_page[idx + 1] = bounds
+                for label in set(labels):
+                    pages_per_watermark[label] = pages_per_watermark.get(label, 0) + 1
+            finally:
+                page.close()
+        if pages_per_watermark:
+            doc.save(str(dest))
+    finally:
+        doc.close()
+    return pages_per_watermark, boxes_by_page
+
+
+def _image_hash(image) -> str:
+    import hashlib
+    return hashlib.md5(image.convert("RGB").tobytes()).hexdigest()
+
+
+def clean_watermarks_from_images(
+    doc: Any,
+    raw_assets_dir: Path,
+    cleaned_pdf: Path,
+    boxes_by_page: Dict[int, List[Tuple[float, float, float, float]]],
+) -> int:
+    """Repaint the watermark area of saved picture crops from the cleaned PDF copy.
+
+    Docling converts the original PDF, so its layout and text stay exactly as before. Each
+    saved picture is matched to Docling's picture item by content, which gives its page and
+    position. Where a removed watermark overlaps the picture, only that small area is copied
+    from the same spot of the cleaned page, so the rest of the image is untouched.
+    Returns the number of images changed. Never raises.
+    """
+    changed = 0
+    try:
+        from urllib.parse import unquote
+        from PIL import Image
+        import pypdfium2
+
+        if not boxes_by_page or not raw_assets_dir.exists():
+            return 0
+        files = [f for f in raw_assets_dir.iterdir() if f.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")]
+        if not files:
+            return 0
+        by_hash: Dict[str, List[Path]] = {}
+        for f in files:
+            with Image.open(f) as im:
+                by_hash.setdefault(_image_hash(im), []).append(f)
+
+        jobs: Dict[Path, Tuple[int, Tuple[float, float, float, float]]] = {}
+        for pic in getattr(doc, "pictures", []):
+            try:
+                im = pic.get_image(doc)
+                if im is None or not pic.prov:
+                    continue
+                matches = by_hash.get(_image_hash(im))
+                if not matches:
+                    continue
+                prov = pic.prov[0]
+                bbox = prov.bbox.to_bottom_left_origin(doc.pages[prov.page_no].size.height) \
+                    if hasattr(prov.bbox, "to_bottom_left_origin") and prov.page_no in doc.pages else prov.bbox
+                for f in matches:
+                    jobs[f] = (prov.page_no, (bbox.l, bbox.b, bbox.r, bbox.t))
+            except Exception:
+                continue
+
+        pad = 1.5  # points of margin around the watermark text
+        cleaned = pypdfium2.PdfDocument(str(cleaned_pdf))
+        renders: Dict[int, Any] = {}
+        try:
+            for f, (page_no, (bl, bb, br, bt)) in jobs.items():
+                boxes = boxes_by_page.get(page_no)
+                if not boxes or br <= bl or bt <= bb:
+                    continue
+                overlapping = [bx for bx in boxes if br > bx[0] and bl < bx[2] and bt > bx[1] and bb < bx[3]]
+                if not overlapping:
+                    continue
+                if page_no not in renders:
+                    page = cleaned[page_no - 1]
+                    try:
+                        renders[page_no] = (page.render(scale=3.0).to_pil().convert("RGB"), page.get_size()[1])
+                    finally:
+                        page.close()
+                render, page_height = renders[page_no]
+                with Image.open(f) as src_im:
+                    fmt = src_im.format
+                    target = src_im.convert("RGBA" if "A" in src_im.getbands() else "RGB")
+                width, height = target.size
+                sx = width / (br - bl)
+                sy = height / (bt - bb)
+                for wl, wbnd, wr, wt in overlapping:
+                    x0 = max(0, int((wl - pad - bl) * sx))
+                    x1 = min(width, int((wr + pad - bl) * sx) + 1)
+                    y0 = max(0, int((bt - (wt + pad)) * sy))
+                    y1 = min(height, int((bt - (wbnd - pad)) * sy) + 1)
+                    if x1 <= x0 or y1 <= y0:
+                        continue
+                    # Same spot on the cleaned page, in render pixels (3 px per point).
+                    px0 = bl + x0 / sx
+                    px1 = bl + x1 / sx
+                    py_top = bt - y0 / sy
+                    py_bottom = bt - y1 / sy
+                    piece = render.crop((
+                        round(px0 * 3.0), round((page_height - py_top) * 3.0),
+                        round(px1 * 3.0), round((page_height - py_bottom) * 3.0),
+                    )).resize((x1 - x0, y1 - y0))
+                    if target.mode == "RGBA":
+                        piece = piece.convert("RGBA")
+                    target.paste(piece, (x0, y0))
+                target.save(f, format=fmt)
+                changed += 1
+        finally:
+            cleaned.close()
+    except Exception:
+        return changed
+    return changed
+
+
 def format_watermark_for_console(text: str) -> str:
     """Hide order numbers in the console line: "Brian Umberger (Order #28754527)" -> "... (Order #…)"."""
     return re.sub(r"#\s*\w*\d\w*", "#…", text)
@@ -2109,6 +2298,27 @@ def convert_single_pdf(
         heading_note = "No bookmarks found: trying heading numbering, then Granite Docling's own levels"
     print(f"  🔖 {heading_note}")
 
+    # Store watermarks (e.g. "Name (Order #12345)" stamped on every page). Detection reads the
+    # original PDF and never raises. When found, a temporary copy of the PDF is written with
+    # the watermark text objects removed. Docling still converts the original PDF, so layout
+    # and text are unchanged; the cleaned copy is only used to repaint the watermark area of
+    # picture crops that contain it. If the copy can't be made, only the Markdown is cleaned.
+    watermarks = detect_store_watermarks(pdf_path)
+    watermark_pages: Dict[str, int] = {}
+    watermark_boxes: Dict[int, List[Tuple[float, float, float, float]]] = {}
+    watermark_tmp_dir: Optional[Path] = None
+    cleaned_pdf: Optional[Path] = None
+    if watermarks:
+        try:
+            import tempfile
+            watermark_tmp_dir = Path(tempfile.mkdtemp(prefix="rpg2md_watermark_"))
+            cleaned_pdf = watermark_tmp_dir / pdf_path.name
+            watermark_pages, watermark_boxes = make_pdf_without_watermark_objects(pdf_path, watermarks, cleaned_pdf)
+            if not (watermark_pages and cleaned_pdf.exists()):
+                watermark_pages, watermark_boxes, cleaned_pdf = {}, {}, None
+        except Exception:
+            watermark_pages, watermark_boxes, cleaned_pdf = {}, {}, None
+
     try:
         with LiveActivityStatus(f"Converting with {pipeline_label}"):
             result = converter.convert(str(pdf_path), page_range=page_range)
@@ -2127,6 +2337,9 @@ def convert_single_pdf(
         for note in heading_notes:
             print(f"  🔖 {note}")
 
+        if cleaned_pdf is not None and not args.no_images:
+            clean_watermarks_from_images(doc, temp_raw_assets, cleaned_pdf, watermark_boxes)
+
         img_count = 0
         if not args.no_images:
             img_count = postprocess_assets_and_links(
@@ -2144,10 +2357,8 @@ def convert_single_pdf(
             md_content = out_md.read_text(encoding="utf-8")
             cleaned_content = cleanup_markdown_text(md_content)
 
-            # Store watermarks (e.g. "Name (Order #12345)" stamped on every page) that survived
-            # as their own lines are removed. Detection never raises.
+            # Backstop: watermark lines that survived as their own Markdown lines are removed.
             watermark_removed: Dict[str, int] = {}
-            watermarks = detect_store_watermarks(pdf_path)
             if watermarks:
                 try:
                     cleaned_content, watermark_removed = remove_watermark_lines(cleaned_content, watermarks)
@@ -2156,9 +2367,14 @@ def convert_single_pdf(
 
             if cleaned_content != md_content:
                 out_md.write_text(cleaned_content, encoding="utf-8")
-            for watermark, places in watermark_removed.items():
-                unit = "place" if places == 1 else "places"
-                print(f"  🧹 Removed watermark: {format_watermark_for_console(watermark)} ({places} {unit})")
+            for watermark in watermarks:
+                pages = watermark_pages.get(watermark, 0)
+                places = watermark_removed.get(watermark, 0)
+                label = format_watermark_for_console(watermark)
+                if pages:
+                    print(f"  🧹 Removed watermark: {label} from {pages} {'page' if pages == 1 else 'pages'}")
+                elif places:
+                    print(f"  🧹 Removed watermark: {label} ({places} {'place' if places == 1 else 'places'})")
 
         if temp_raw_assets.exists():
             for f in temp_raw_assets.glob("*"):
@@ -2179,6 +2395,10 @@ def convert_single_pdf(
             import shutil
             shutil.rmtree(temp_raw_assets, ignore_errors=True)
         return False
+    finally:
+        if watermark_tmp_dir is not None:
+            import shutil
+            shutil.rmtree(watermark_tmp_dir, ignore_errors=True)
 
 
 def resolve_caption_server(args: argparse.Namespace, interactive: bool) -> bool:

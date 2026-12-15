@@ -872,5 +872,102 @@ class TestStoreWatermarkRemoval(unittest.TestCase):
         self.assertEqual(rpg2md.format_watermark_for_console("Licensed to Jane"), "Licensed to Jane")
 
 
+def _build_watermark_pdf(pages: int = 4, watermark: str = "Brian Umberger (Order #28754527)"):
+    """Tiny PDF: each page has body text, a page number and the watermark at the bottom.
+    Page 2 also has the same watermark text at the top."""
+    objects = []
+
+    def add(body: bytes) -> int:
+        objects.append(body)
+        return len(objects)
+
+    font = add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    pages_placeholder = add(b"")
+    escaped = watermark.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    kids = []
+    for i in range(pages):
+        ops = (f"BT /F1 10 Tf 72 700 Td (Chapter text on page {i + 1}) Tj ET\n"
+               f"BT /F1 8 Tf 560 15 Td ({i + 1}) Tj ET\n"
+               f"BT /F1 6 Tf 5 5 Td ({escaped}) Tj ET\n").encode()
+        if i == 1:
+            ops += f"BT /F1 6 Tf 5 780 Td ({escaped}) Tj ET\n".encode()
+        content = add(b"<< /Length " + str(len(ops)).encode() + b" >>\nstream\n" + ops + b"endstream")
+        kids.append(add(
+            b"<< /Type /Page /Parent " + str(pages_placeholder).encode() + b" 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 " + str(font).encode() + b" 0 R >> >> /Contents "
+            + str(content).encode() + b" 0 R >>"
+        ))
+    objects[pages_placeholder - 1] = (b"<< /Type /Pages /Kids [" + b" ".join(str(k).encode() + b" 0 R" for k in kids)
+                                      + b"] /Count " + str(pages).encode() + b" >>")
+    catalog = add(b"<< /Type /Catalog /Pages " + str(pages_placeholder).encode() + b" 0 R >>")
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += str(i).encode() + b" 0 obj\n" + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 " + str(len(objects) + 1).encode() + b"\n0000000000 65535 f \n"
+    for off in offsets:
+        out += f"{off:010d} 00000 n \n".encode()
+    out += (b"trailer\n<< /Size " + str(len(objects) + 1).encode() + b" /Root " + str(catalog).encode()
+            + b" 0 R >>\nstartxref\n" + str(xref).encode() + b"\n%%EOF\n")
+    return bytes(out)
+
+
+class TestWatermarkObjectRemoval(unittest.TestCase):
+    WM = "Brian Umberger (Order #28754527)"
+
+    def setUp(self):
+        self.temp_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.temp_dir)
+        self.pdf = self.temp_dir / "book.pdf"
+        self.pdf.write_bytes(_build_watermark_pdf())
+
+    def _page_texts(self, path):
+        import pypdfium2
+        doc = pypdfium2.PdfDocument(str(path))
+        try:
+            texts = []
+            for i in range(len(doc)):
+                page = doc[i]
+                tp = page.get_textpage()
+                texts.append(tp.get_text_range())
+                tp.close()
+                page.close()
+            return texts
+        finally:
+            doc.close()
+
+    def test_detects_watermark_in_synthetic_pdf(self):
+        self.assertEqual(rpg2md.detect_store_watermarks(self.pdf), [self.WM])
+
+    def test_removes_watermark_objects_in_edge_strips_only(self):
+        dest = self.temp_dir / "clean.pdf"
+        pages, boxes = rpg2md.make_pdf_without_watermark_objects(self.pdf, [self.WM], dest)
+        self.assertEqual(pages, {self.WM: 4})
+        self.assertEqual(sorted(boxes), [1, 2, 3, 4])
+        self.assertEqual(len(boxes[2]), 2)  # bottom and top
+        texts = self._page_texts(dest)
+        self.assertTrue(all(self.WM not in t for t in texts))
+        for i, t in enumerate(texts, 1):
+            self.assertIn(f"Chapter text on page {i}", t)
+            self.assertIn(str(i), t)
+        # Original PDF untouched.
+        self.assertEqual(self.pdf.read_bytes(), _build_watermark_pdf())
+
+    def test_other_text_is_not_removed(self):
+        dest = self.temp_dir / "clean.pdf"
+        pages, boxes = rpg2md.make_pdf_without_watermark_objects(self.pdf, ["Something else"], dest)
+        self.assertEqual(pages, {})
+        self.assertFalse(dest.exists())
+
+    def test_unreadable_pdf_raises_for_fallback(self):
+        with self.assertRaises(Exception):
+            rpg2md.make_pdf_without_watermark_objects(self.temp_dir / "missing.pdf", [self.WM], self.temp_dir / "x.pdf")
+
+    def test_image_cleaning_without_boxes_changes_nothing(self):
+        self.assertEqual(rpg2md.clean_watermarks_from_images(None, self.temp_dir, self.pdf, {}), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
