@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
 rpg2md.py - RPG PDF to GitHub-Flavored Markdown Converter
-Powered by Docling v2, IBM Granite Docling VLM (258M and v2 500M), Apple Vision, and Local VLMs.
+Powered by Docling, IBM Granite Docling v2 (500M and 2B) and SmolVLM.
 
 Converts tabletop RPG PDFs in `_input/` to clean Markdown in `_output/<DocName>/`,
-extracting high-res images into `_output/<DocName>/_assets/` with AI alt-text.
+extracting high-res images into `_output/<DocName>/_assets/` with AI captions as alt-text.
+Each PDF is checked first: modern (digital) PDFs go through Docling's layout and table models,
+scanned PDFs through Granite Docling v2.
 """
 
 import os
@@ -23,6 +25,7 @@ import html.entities
 import itertools
 import json
 import logging
+import platform
 import re
 import threading
 import time
@@ -32,7 +35,7 @@ import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-__version__ = "1.4.0"
+__version__ = "2.0.0"
 
 # Base directory anchoring (resolves reliably regardless of current working directory)
 BASE_DIR = Path(__file__).resolve().parent
@@ -47,19 +50,13 @@ logging.getLogger("docling").setLevel(logging.ERROR)
 logging.getLogger("urllib3").setLevel(logging.ERROR)
 
 # Docling Imports
-from docling.datamodel import vlm_model_specs
 from docling.datamodel.base_models import InputFormat
 from docling.datamodel.pipeline_options import (
     AcceleratorOptions,
-    EasyOcrOptions,
     HeadingHierarchyOptions,
-    OcrMacOptions,
-    OcrMode,
     PdfPipelineOptions,
-    RapidOcrOptions,
     TableFormerMode,
     TableStructureOptions,
-    TesseractOcrOptions,
     VlmConvertOptions,
     VlmPipelineOptions,
 )
@@ -69,9 +66,12 @@ from docling.pipeline.standard_pdf_pipeline import StandardPdfPipeline
 from docling.pipeline.vlm_pipeline import VlmPipeline
 from docling_core.types.doc import ImageRefMode
 from docling_core.types.doc.document import DoclingDocument, SectionHeaderItem, TitleItem
+from docling_core.transforms.serializer.base import SerializationResult  # noqa: F401
+from docling_core.transforms.serializer.common import create_ser_result
 from docling_core.transforms.serializer.markdown import (
     MarkdownDocSerializer,
     MarkdownParams,
+    MarkdownPictureSerializer,
     MarkdownTextSerializer,
 )
 
@@ -86,18 +86,50 @@ def get_optimal_threads() -> int:
     return max(1, cores - 2) if cores > 4 else cores
 
 
-# Pipelines that run an end-to-end Granite Docling VLM ("vlm" is an alias of "granite")
-VLM_PIPELINES = ("vlm", "granite", "granite-v2")
+# Conversion pipelines:
+#   "modular"       -> Digital PDFs: Docling layout + TableFormer (reads the PDF's own text)
+#   "granite-v2"    -> Scanned PDFs, Standard: Granite Docling v2 500M
+#   "granite-v2-2b" -> Scanned PDFs, Rough scan: Granite Docling v2 2B
+#   "auto"          -> pick per PDF from the detected PDF type (the default)
+PIPELINE_AUTO = "auto"
+PIPELINE_CHOICES = (PIPELINE_AUTO, "modular", "granite-v2", "granite-v2-2b")
+VLM_PIPELINES = ("granite-v2", "granite-v2-2b")
+VLM_PRESETS = {"granite-v2": "granite_docling_v2_500m", "granite-v2-2b": "granite_docling_v2_2b"}
 GRANITE_V2_REPO = "ibm-granite/granite-docling-v2-500m"
+GRANITE_V2_2B_REPO = "ibm-granite/granite-docling-v2-2b"
+
+# Detected PDF types
+PDF_DIGITAL = "digital"
+PDF_SCANNED = "scanned"
+
+# Scan quality setting for scanned PDFs (wizard / presets)
+SCAN_STANDARD = "standard"
+SCAN_ROUGH = "rough"
 
 
 def get_pipeline_label(pipeline: str) -> str:
     """Human-readable label for the selected pipeline engine."""
     if pipeline == "granite-v2":
-        return "IBM Granite Docling v2 VLM (500M)"
-    if pipeline in ("vlm", "granite"):
-        return "IBM Granite Docling VLM (258M)"
-    return "Modular Pipeline"
+        return "Granite Docling v2 (500M)"
+    if pipeline == "granite-v2-2b":
+        return "Granite Docling v2 (2B)"
+    return "Docling Layout & Tables"
+
+
+def get_type_label(pipeline: str) -> str:
+    """PDF type label shown to the user for the pipeline a PDF runs through."""
+    if pipeline == "granite-v2":
+        return "Scanned"
+    if pipeline == "granite-v2-2b":
+        return "Rough scan"
+    return "Digital"
+
+
+def pipeline_for(pdf_type: str, scan_quality: str = SCAN_STANDARD) -> str:
+    """Map a detected PDF type (and the scan setting) to a pipeline."""
+    if pdf_type == PDF_SCANNED:
+        return "granite-v2-2b" if scan_quality == SCAN_ROUGH else "granite-v2"
+    return "modular"
 
 
 def is_mlx_available() -> bool:
@@ -110,6 +142,33 @@ def is_mlx_available() -> bool:
         return True
     except ImportError:
         return False
+
+
+HW_MLX = "mlx"
+HW_APPLE = "apple"
+HW_CUDA = "cuda"
+HW_CPU = "cpu"
+
+
+def detect_hardware() -> Tuple[str, str]:
+    """Return (kind, label) for the best compute hardware found: MLX, Apple GPU, CUDA GPU or CPU only."""
+    is_apple_silicon = sys.platform == "darwin" and platform.machine() == "arm64"
+    if is_apple_silicon and is_mlx_available():
+        return HW_MLX, "Apple Silicon with MLX"
+    try:
+        import torch
+        if torch.cuda.is_available():
+            try:
+                name = torch.cuda.get_device_name(0)
+            except Exception:
+                name = "NVIDIA GPU"
+            return HW_CUDA, f"CUDA GPU ({name})"
+        mps = getattr(torch.backends, "mps", None)
+        if mps is not None and mps.is_available():
+            return HW_APPLE, "Apple Silicon GPU (MLX not installed, using PyTorch)"
+    except Exception:
+        pass
+    return HW_CPU, "CPU only (no GPU found, scanned PDFs will be slow)"
 
 
 def get_pdf_page_count(pdf_path: Path) -> int:
@@ -125,102 +184,362 @@ def get_pdf_page_count(pdf_path: Path) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Model Cache Verification & Preflight Downloader
+# PDF Type Detection (Digital vs Scanned)
 # ---------------------------------------------------------------------------
 
-def is_hf_model_cached(repo_id: str) -> bool:
-    """Check if Hugging Face repo has a valid downloaded snapshot in ~/.cache/huggingface/hub/."""
-    hub_dir = Path.home() / ".cache" / "huggingface" / "hub"
-    folder_name = f"models--{repo_id.replace('/', '--')}"
-    target_dir = hub_dir / folder_name
-    snapshots_dir = target_dir / "snapshots"
-    if snapshots_dir.exists() and any(snapshots_dir.iterdir()):
+# A page counts as a scan when images cover at least this share of the page...
+SCAN_IMAGE_COVERAGE = 0.80
+# ...and it has no visible text (no text at all, or only an invisible OCR text layer).
+# The PDF counts as scanned when at least this share of its checked (non-blank) pages are scans.
+SCAN_PAGE_SHARE = 0.5
+# At most this many pages are checked, spread evenly through the PDF.
+DETECT_MAX_PAGES = 30
+
+# PDF text render modes that draw nothing on the page: 3 = invisible, 7 = clip only.
+# OCR tools write their text layer this way over the scanned page image.
+_INVISIBLE_RENDER_MODES = (3, 7)
+
+
+def classify_page_objects(page_area: float, image_areas: List[float], text_modes: List[int]) -> str:
+    """Classify one page from its image areas and the render modes of its text objects.
+
+    Returns "blank" (nothing on the page), "scan" (images cover the page and there is no visible
+    text: image-only, or images under an invisible OCR text layer) or "digital".
+    """
+    if not image_areas and not text_modes:
+        return "blank"
+    coverage = min(1.0, sum(image_areas) / page_area) if page_area > 0 else 0.0
+    visible_text = sum(1 for m in text_modes if m not in _INVISIBLE_RENDER_MODES)
+    if coverage >= SCAN_IMAGE_COVERAGE and visible_text == 0:
+        return "scan"
+    return "digital"
+
+
+def classify_pdf_pages(page_kinds: List[str]) -> str:
+    """Decide the PDF type from its page classifications (see classify_page_objects)."""
+    counted = [k for k in page_kinds if k != "blank"]
+    if not counted:
+        return PDF_DIGITAL
+    scans = sum(1 for k in counted if k == "scan")
+    return PDF_SCANNED if scans / len(counted) >= SCAN_PAGE_SHARE else PDF_DIGITAL
+
+
+def _sample_page_indices(total: int, max_pages: int = DETECT_MAX_PAGES) -> List[int]:
+    if total <= max_pages:
+        return list(range(total))
+    step = total / max_pages
+    return sorted({int(i * step) for i in range(max_pages)})
+
+
+def _page_object_summary(page: Any) -> Tuple[float, List[float], List[int]]:
+    """Return (page area, image areas, text render modes) for one pypdfium2 page (raw PDFium calls)."""
+    import pypdfium2.raw as pdfium_c
+    import ctypes
+
+    width, height = page.get_size()
+    page_area = float(width) * float(height)
+    image_areas: List[float] = []
+    text_modes: List[int] = []
+
+    def bounds(obj) -> Tuple[float, float, float, float]:
+        left, bottom, right, top = (ctypes.c_float() for _ in range(4))
+        ok = pdfium_c.FPDFPageObj_GetBounds(obj, left, bottom, right, top)
+        if not ok:
+            return (0.0, 0.0, 0.0, 0.0)
+        return (left.value, bottom.value, right.value, top.value)
+
+    def clipped_area(b: Tuple[float, float, float, float]) -> float:
+        l, bt, r, t = b
+        l, r = max(0.0, min(l, r)), min(float(width), max(l, r))
+        bt, t = max(0.0, min(bt, t)), min(float(height), max(bt, t))
+        return max(0.0, r - l) * max(0.0, t - bt)
+
+    def walk(obj, outer_bounds=None, depth=0):
+        kind = pdfium_c.FPDFPageObj_GetType(obj)
+        if kind == pdfium_c.FPDF_PAGEOBJ_TEXT:
+            text_modes.append(int(pdfium_c.FPDFTextObj_GetTextRenderMode(obj)))
+        elif kind == pdfium_c.FPDF_PAGEOBJ_IMAGE:
+            # Inside a form XObject the child bounds are in form space, so use the form's bounds
+            image_areas.append(clipped_area(outer_bounds or bounds(obj)))
+        elif kind == pdfium_c.FPDF_PAGEOBJ_FORM and depth < 8:
+            form_bounds = outer_bounds or bounds(obj)
+            for i in range(pdfium_c.FPDFFormObj_CountObjects(obj)):
+                walk(pdfium_c.FPDFFormObj_GetObject(obj, i), form_bounds, depth + 1)
+
+    for i in range(pdfium_c.FPDFPage_CountObjects(page.raw)):
+        walk(pdfium_c.FPDFPage_GetObject(page.raw, i))
+    return page_area, image_areas, text_modes
+
+
+def detect_pdf_type(pdf_path: Path) -> str:
+    """Detect whether a PDF is digital or scanned.
+
+    A PDF counts as scanned when most of its pages are page-sized images with no visible text:
+    image-only pages, or pages with an invisible OCR text layer (text render mode 3) over the
+    page image. Everything else counts as digital. If the PDF can't be read, digital is assumed.
+    """
+    try:
+        import pypdfium2
+        doc = pypdfium2.PdfDocument(str(pdf_path))
+    except Exception:
+        return PDF_DIGITAL
+    try:
+        kinds = []
+        for idx in _sample_page_indices(len(doc)):
+            page = doc[idx]
+            try:
+                kinds.append(classify_page_objects(*_page_object_summary(page)))
+            finally:
+                page.close()
+        return classify_pdf_pages(kinds)
+    except Exception:
+        return PDF_DIGITAL
+    finally:
+        doc.close()
+
+
+# ---------------------------------------------------------------------------
+# Models: First-Run Screen, Cache Checks & Downloads
+# ---------------------------------------------------------------------------
+
+# Only weights, configs and tokenizers are fetched (some repos also hold large ONNX exports).
+_HF_ALLOW_PATTERNS = ["*.json", "*.safetensors", "*.txt", "*.jinja", "*.model", "*.py"]
+
+FIRST_RUN_MARKER = BASE_DIR / ".first_run_done"
+
+
+def get_model_catalog() -> List[Dict[str, Any]]:
+    """The models RPG2MD uses: key, display name, Hugging Face downloads, and whether it is required.
+
+    Each download is (repo_id, revision, weight file that proves it is downloaded, allow_patterns).
+    SmolVLM uses the MLX build on Apple Silicon with MLX, the standard build elsewhere.
+    """
+    smolvlm_repo = "moot20/SmolVLM-256M-Instruct-MLX" if is_mlx_available() else "HuggingFaceTB/SmolVLM-256M-Instruct"
+    return [
+        {
+            "key": "layout",
+            "name": "Docling Layout & Tables",
+            "required": True,
+            "downloads": [
+                ("docling-project/docling-layout-heron", None, "model.safetensors", None),
+                ("docling-project/docling-models", "v2.3.0",
+                 "model_artifacts/tableformer/accurate/tableformer_accurate.safetensors", None),
+            ],
+        },
+        {
+            "key": "granite-v2",
+            "name": "Granite Docling v2 (500M)",
+            "required": True,
+            "downloads": [(GRANITE_V2_REPO, None, "model.safetensors", _HF_ALLOW_PATTERNS)],
+        },
+        {
+            "key": "smolvlm",
+            "name": "SmolVLM (256M)",
+            "required": True,
+            "downloads": [(smolvlm_repo, None, "model.safetensors", _HF_ALLOW_PATTERNS)],
+        },
+        {
+            "key": "granite-v2-2b",
+            "name": "Granite Docling v2 (2B)",
+            "required": False,
+            "downloads": [(GRANITE_V2_2B_REPO, None, "model.safetensors", _HF_ALLOW_PATTERNS)],
+        },
+    ]
+
+
+def get_model(key: str) -> Dict[str, Any]:
+    return next(m for m in get_model_catalog() if m["key"] == key)
+
+
+def _hf_cache_dir() -> Path:
+    try:
+        from huggingface_hub import constants
+        return Path(constants.HF_HUB_CACHE)
+    except Exception:
+        return Path.home() / ".cache" / "huggingface" / "hub"
+
+
+def is_hf_file_cached(repo_id: str, filename: str) -> bool:
+    """True when a snapshot of the repo in the Hugging Face cache holds the given file (symlinks resolved)."""
+    snapshots_dir = _hf_cache_dir() / f"models--{repo_id.replace('/', '--')}" / "snapshots"
+    if not snapshots_dir.exists():
+        return False
+    return any((snap / filename).exists() for snap in snapshots_dir.iterdir() if snap.is_dir())
+
+
+def is_hf_file_cached_at(repo_id: str, filename: str, revision: Optional[str]) -> bool:
+    """Like is_hf_file_cached, but for a pinned revision (tag) the cache must also know that tag,
+    so the model can be found offline."""
+    if revision is None:
+        return is_hf_file_cached(repo_id, filename)
+    try:
+        from huggingface_hub import try_to_load_from_cache
+        path = try_to_load_from_cache(repo_id, filename, revision=revision)
+        return isinstance(path, str) and Path(path).exists()
+    except Exception:
+        return False
+
+
+def is_model_installed(model: Dict[str, Any]) -> bool:
+    return all(is_hf_file_cached_at(repo, weight, rev) for repo, rev, weight, _pat in model["downloads"])
+
+
+_original_download_hf_model = None
+
+
+def install_model_download_filter() -> None:
+    """Make Docling fetch only the files RPG2MD needs for its catalog models.
+
+    Docling's VLM engines download a whole Hugging Face repo when they load a model. The
+    standard SmolVLM repo also holds about 3 GB of ONNX copies that are never used, so for
+    catalog models with a file filter Docling's download goes through the same filter as
+    RPG2MD's own downloads (weights, configs and tokenizers only).
+    """
+    global _original_download_hf_model
+    from docling.models.utils import hf_model_download
+
+    if _original_download_hf_model is not None:
+        return
+    _original_download_hf_model = hf_model_download.download_hf_model
+    patterns_by_repo = {}
+    for model in get_model_catalog() + [{"downloads": [("HuggingFaceTB/SmolVLM-256M-Instruct", None, "", _HF_ALLOW_PATTERNS)]}]:
+        for repo, _rev, _weight, patterns in model["downloads"]:
+            if patterns:
+                patterns_by_repo[repo] = patterns
+
+    def filtered_download_hf_model(repo_id, local_dir=None, force=False, progress=False, revision=None, trust_remote_code=False):
+        patterns = patterns_by_repo.get(repo_id)
+        if patterns is None or local_dir is not None:
+            return _original_download_hf_model(
+                repo_id=repo_id, local_dir=local_dir, force=force, progress=progress,
+                revision=revision, trust_remote_code=trust_remote_code,
+            )
+        from huggingface_hub import snapshot_download
+        return Path(snapshot_download(repo_id=repo_id, revision=revision, allow_patterns=patterns, force_download=force))
+
+    hf_model_download.download_hf_model = filtered_download_hf_model
+
+
+def download_model(model: Dict[str, Any]) -> bool:
+    """Download one catalog model into the Hugging Face cache (skips files already there)."""
+    if is_model_installed(model):
+        print(f"  ✔ {model['name']}: Installed")
         return True
-    return False
-
-
-def prefetch_hf_model(repo_id: str, display_name: str, est_size_mb: int) -> bool:
-    """Download Hugging Face model with visual status if not already cached in ~/.cache/huggingface/hub/."""
-    if is_hf_model_cached(repo_id):
-        print(f"  ✔ Model '{display_name}' verified in cache.")
-        return True
-
-    print(f"\n⬇ Downloading {display_name} weights (~{est_size_mb} MB) from Hugging Face Hub...")
-    print(f"  Cache Path: ~/.cache/huggingface/hub/models--{repo_id.replace('/', '--')}/")
+    print(f"  ⬇ Downloading {model['name']}...")
     try:
         from huggingface_hub import snapshot_download
-        snapshot_download(repo_id=repo_id)
-        print(f"  ✔ {display_name} downloaded successfully!")
+        for repo, rev, _weight, patterns in model["downloads"]:
+            snapshot_download(repo_id=repo, revision=rev, allow_patterns=patterns)
+        print(f"  ✔ {model['name']}: Installed")
         return True
     except Exception as e:
-        print(f"  ⚠️ Hugging Face prefetch notice: {e}. Proceeding with dynamic loader.", file=sys.stderr)
+        print(f"  ⚠️ Could not download {model['name']}: {e}", file=sys.stderr)
         return False
 
 
-def is_easyocr_cached() -> bool:
-    """Check if EasyOCR PyTorch weights exist in ~/.EasyOCR/model/."""
-    easyocr_dir = Path.home() / ".EasyOCR" / "model"
-    craft_file = easyocr_dir / "craft_mlt_25k.pth"
-    return craft_file.exists()
+def render_model_screen(show_status: bool = False) -> str:
+    """The first-run model screen text. With show_status, each model is marked Installed / Not downloaded."""
+    def status(key: str) -> str:
+        if not show_status:
+            return ""
+        return "  [Installed]" if is_model_installed(get_model(key)) else "  [Not downloaded]"
+
+    return (
+        "Before your first conversion, RPG2MD needs a few small AI models. They download once, are saved "
+        "on this computer, and everything runs offline after that. Nothing about your PDFs is ever uploaded.\n"
+        "\n"
+        "Required\n"
+        f"  • Docling Layout & Tables: approx. 150 MB{status('layout')}\n"
+        "      For modern PDFs. Converts the headings, text, images, and tables on each page.\n"
+        "\n"
+        f"  • Granite Docling v2 (500M): approx. 1.2 GB{status('granite-v2')}\n"
+        "      For older PDFs. Scans the books for headings, text, images, and tables on each page.\n"
+        "\n"
+        f"  • SmolVLM (256M): approx. 550 MB{status('smolvlm')}\n"
+        "      For image captions. Writes a basic caption for each image.\n"
+        "\n"
+        "Optional\n"
+        f"  • Granite Docling v2 (2B): up to 6 GB{status('granite-v2-2b')}\n"
+        "      Slower but more accurate on rough, faded or crooked\n"
+        "      scans. Downloaded only if you choose \"Rough scan.\"\n"
+        "\n"
+        "  [1] Download required now (recommended)\n"
+        "  [2] Download required + optional now\n"
+        "  [3] Download each model when needed\n"
+        "  [4] Quit\n"
+    )
 
 
-def prefetch_easyocr() -> bool:
-    """Download EasyOCR PyTorch weights if missing."""
-    if is_easyocr_cached():
-        print("  ✔ EasyOCR weights verified in cache (~/.EasyOCR/model/).")
-        return True
+def run_model_screen(show_status: bool = False) -> int:
+    """Show the model screen, act on the choice and return it (1-4).
 
-    print("\n⬇ Downloading EasyOCR PyTorch weights (~45 MB)...")
+    On end of input (no answer possible, e.g. an AI assistant or script with no stdin) it acts as
+    [3] Download each model when needed. The first-run marker is written for choices 1-3.
+    """
+    print()
+    print(render_model_screen(show_status=show_status))
+    choice = 3
+    while True:
+        try:
+            raw = input("Choice [DEFAULT=1]: ").strip()
+        except EOFError:
+            print("\n  (No answer given: models will download when needed.)")
+            return 3
+        if not raw:
+            choice = 1
+            break
+        if raw.isdigit() and 1 <= int(raw) <= 4:
+            choice = int(raw)
+            break
+        print("Invalid selection. Please enter a number between 1 and 4.")
+
+    if choice == 4:
+        return 4
+    if choice in (1, 2):
+        print()
+        for model in get_model_catalog():
+            if model["required"] or choice == 2:
+                download_model(model)
     try:
-        import easyocr
-        easyocr.Reader(["en"], verbose=False)
-        print("  ✔ EasyOCR weights downloaded successfully!")
-        return True
-    except Exception as e:
-        print(f"  ⚠️ EasyOCR prefetch notice: {e}", file=sys.stderr)
-        return False
+        FIRST_RUN_MARKER.write_text(f"RPG2MD {__version__}\n", encoding="utf-8")
+    except OSError:
+        pass
+    if choice == 3:
+        print("\n  ✔ OK. Each model will download the first time it is needed.")
+    return choice
 
 
-def ensure_models_ready(args: argparse.Namespace):
-    """Preflight check for built-in models selected in the active configuration."""
-    # 1. Granite Docling VLM
-    if getattr(args, "pipeline", "modular") in ("vlm", "granite"):
-        if getattr(args, "device", "auto") in ("mps", "auto") and is_mlx_available():
-            prefetch_hf_model("ibm-granite/granite-docling-258M-mlx", "IBM Granite Docling (258M MLX)", 631)
-        else:
-            prefetch_hf_model("ibm-granite/granite-docling-258M", "IBM Granite Docling (258M VLM)", 512)
-    elif getattr(args, "pipeline", "modular") == "granite-v2":
-        prefetch_hf_model(GRANITE_V2_REPO, "IBM Granite Docling v2 (500M VLM)", 1180)
-
-    # 2. SmolVLM-256M Alt-Text (Modular pipeline only)
-    if getattr(args, "pipeline", "modular") == "modular" and not getattr(args, "no_images", False) and getattr(args, "vlm", "smolvlm") == "smolvlm":
-        prefetch_hf_model("HuggingFaceTB/SmolVLM-256M-Instruct", "SmolVLM-256M", 550)
-
-    # 3. EasyOCR
-    if getattr(args, "pipeline", "modular") == "modular" and getattr(args, "ocr", "none") == "easyocr":
-        prefetch_easyocr()
+def missing_required_models() -> List[str]:
+    return [m["name"] for m in get_model_catalog() if m["required"] and not is_model_installed(m)]
 
 
-def download_all_builtin_models():
-    """Command to download all built-in models up front for offline use."""
-    print("=" * 60)
-    print("          RPG2MD - Pre-downloading Built-in AI Models         ")
-    print("=" * 60)
-    prefetch_hf_model("ibm-granite/granite-docling-258M", "IBM Granite Docling (258M VLM)", 512)
-    if is_mlx_available():
-        prefetch_hf_model("ibm-granite/granite-docling-258M-mlx", "IBM Granite Docling (258M MLX)", 631)
-    prefetch_hf_model(GRANITE_V2_REPO, "IBM Granite Docling v2 (500M VLM)", 1180)
-    prefetch_hf_model("HuggingFaceTB/SmolVLM-256M-Instruct", "SmolVLM-256M", 550)
-    prefetch_hf_model("docling-project/docling-layout-heron", "Docling Layout Heron", 150)
-    prefetch_easyocr()
-    print("\n" + "=" * 60)
-    print("🎉 All built-in models are downloaded and verified in local cache!")
-    print("=" * 60)
+def models_needed(pipelines: List[str], captions_builtin: bool) -> List[Dict[str, Any]]:
+    """Catalog models needed for the given pipelines and caption choice."""
+    keys = []
+    for p in pipelines:
+        key = "layout" if p == "modular" else p
+        if key not in keys:
+            keys.append(key)
+    if captions_builtin:
+        keys.append("smolvlm")
+    return [get_model(k) for k in keys]
+
+
+def ensure_models_ready(pipelines: List[str], captions_builtin: bool) -> None:
+    """Download any model the coming conversion needs that is not on this computer yet."""
+    for model in models_needed(pipelines, captions_builtin):
+        if not is_model_installed(model):
+            download_model(model)
 
 
 # ---------------------------------------------------------------------------
 # Preset Management
 # ---------------------------------------------------------------------------
+
+# Settings a preset stores (RPG2MD 2.0). Keys from older presets that are not here
+# (pipeline, ocr, scale, naming_scheme, device, ...) are ignored with a note.
+PRESET_KEYS = ("vlm", "vlm_url", "vlm_model", "vlm_words", "no_images", "no_headings", "scan_quality")
+
 
 def get_presets_dir() -> Path:
     """Get the presets directory path, creating it if needed."""
@@ -232,6 +551,13 @@ def get_presets_dir() -> Path:
 def list_presets(presets_dir: Path) -> List[Path]:
     """List all available .json presets in the presets directory."""
     return sorted(list(presets_dir.glob("*.json")))
+
+
+def read_preset_description(preset_path: Path) -> str:
+    try:
+        return str(json.loads(preset_path.read_text(encoding="utf-8")).get("description", "") or "")
+    except Exception:
+        return ""
 
 
 def save_preset(
@@ -247,46 +573,55 @@ def save_preset(
     preset_data = {
         "name": clean_name,
         "description": description or f"Custom preset '{clean_name}'",
-        "pipeline": getattr(args, "pipeline", "modular"),
-        "scale": getattr(args, "scale", 3.0),
-        "no_images": getattr(args, "no_images", False),
-        "naming_scheme": getattr(args, "naming_scheme", "sequential"),
-        "custom_prefix": getattr(args, "custom_prefix", "img"),
         "vlm": getattr(args, "vlm", "smolvlm"),
-        "vlm_url": getattr(args, "vlm_url", "http://127.0.0.1:8888/v1"),
-        "vlm_model": getattr(args, "vlm_model", "Qwen2.5-VL-7B-Instruct-GGUF"),
+        "vlm_url": getattr(args, "vlm_url", None),
+        "vlm_model": getattr(args, "vlm_model", None),
         "vlm_words": getattr(args, "vlm_words", 5),
-        "ocr": getattr(args, "ocr", "none"),
-        "ocr_scale": getattr(args, "ocr_scale", 3.0),
-        "force_ocr": getattr(args, "force_ocr", False),
-        "table_mode": getattr(args, "table_mode", "accurate"),
-        "table_images": getattr(args, "table_images", False),
+        "no_images": getattr(args, "no_images", False),
         "no_headings": normalize_headings_setting(getattr(args, "no_headings", HEADINGS_AUTO)),
-        "device": getattr(args, "device", "auto"),
-        "threads": getattr(args, "threads", get_optimal_threads()),
+        "scan_quality": getattr(args, "scan_quality", SCAN_STANDARD),
     }
 
     preset_file.write_text(json.dumps(preset_data, indent=2), encoding="utf-8")
     return preset_file
 
 
-def load_preset_file(preset_path: Path, args: Any) -> Any:
-    """Load JSON preset file and populate the arguments namespace."""
+def load_preset_file(preset_path: Path, args: Any, quiet: bool = False) -> Any:
+    """Load a JSON preset file into the arguments namespace.
+
+    Only the settings RPG2MD 2.0 still uses are applied; older keys (pipeline, ocr, scale,
+    naming_scheme, ...) are ignored, with a one-line note.
+    """
     if not preset_path.exists():
         print(f"Error: Preset file '{preset_path.name}' not found.", file=sys.stderr)
         return args
 
     try:
         data = json.loads(preset_path.read_text(encoding="utf-8"))
-        for k, v in data.items():
-            if k not in ("file", "pages", "overwrite", "interactive", "download_models"):
-                if k == "no_headings":
-                    v = normalize_headings_setting(v)
-                setattr(args, k, v)
-        return args
     except Exception as e:
         print(f"Error reading preset '{preset_path.name}': {e}", file=sys.stderr)
         return args
+
+    ignored = []
+    for k, v in data.items():
+        if k in ("name", "description"):
+            continue
+        if k not in PRESET_KEYS:
+            ignored.append(k)
+            continue
+        if k == "no_headings":
+            v = normalize_headings_setting(v)
+        if k == "vlm" and v not in ("smolvlm", "local", "none"):
+            v = "smolvlm"
+        if k == "scan_quality" and v not in (SCAN_STANDARD, SCAN_ROUGH):
+            v = SCAN_STANDARD
+        setattr(args, k, v)
+    if ignored and not quiet:
+        print(
+            f"  ℹ️  Preset '{preset_path.stem}' has settings RPG2MD {__version__} no longer uses "
+            f"({', '.join(ignored)}); they were ignored."
+        )
+    return args
 
 
 # ---------------------------------------------------------------------------
@@ -319,38 +654,6 @@ def prompt_text(title: str, default: str = "", prompt_prefix: str = "") -> str:
     default_str = f" [DEFAULT={default}]" if default else ""
     val = input(f"{prefix}{title}{default_str}: ").strip()
     return val if val else default
-
-
-def prompt_int(title: str, default: int, prompt_prefix: str = "", min_val: int = 1) -> int:
-    """Prompt user for integer input with retry validation."""
-    prefix = f"{prompt_prefix} " if prompt_prefix else ""
-    while True:
-        val = input(f"{prefix}{title} [DEFAULT={default}]: ").strip()
-        if not val:
-            return default
-        try:
-            int_val = int(val)
-            if int_val >= min_val:
-                return int_val
-            print(f"Please enter an integer greater than or equal to {min_val}.")
-        except ValueError:
-            print("Invalid input. Please enter a valid whole number.")
-
-
-def prompt_float(title: str, default: float, prompt_prefix: str = "", min_val: float = 0.1) -> float:
-    """Prompt user for float input with retry validation."""
-    prefix = f"{prompt_prefix} " if prompt_prefix else ""
-    while True:
-        val = input(f"{prefix}{title} [DEFAULT={default}]: ").strip()
-        if not val:
-            return default
-        try:
-            float_val = float(val)
-            if float_val >= min_val:
-                return float_val
-            print(f"Please enter a number greater than or equal to {min_val}.")
-        except ValueError:
-            print("Invalid input. Please enter a valid decimal number.")
 
 
 def prompt_yn(title: str, default_yes: bool = True) -> bool:
@@ -464,11 +767,51 @@ class LiveActivityStatus:
 
 
 # ---------------------------------------------------------------------------
-# Local Vision LLM Query (Qwen2.5-VL / DeepSeek via OpenAI API)
+# Image Captions from Your Own AI Server (OpenAI-compatible API)
 # ---------------------------------------------------------------------------
 
+SERVER_EXAMPLES = (
+    ("http://localhost:11434/v1", "Ollama"),
+    ("http://localhost:8000/v1", "oMLX"),
+)
+
+
+def _api_base(url: str) -> str:
+    base = url.strip().rstrip("/")
+    for suffix in ("/chat/completions", "/models"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+    return base
+
+
+def list_server_models(url: str, timeout: float = 5.0) -> List[str]:
+    """Ask an OpenAI-compatible server for its models (GET <url>/models). Raises on connection errors."""
+    req = urllib.request.Request(f"{_api_base(url)}/models", headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    items = data.get("data", []) if isinstance(data, dict) else data
+    models = []
+    for item in items or []:
+        model_id = item.get("id") if isinstance(item, dict) else item
+        if model_id and model_id not in models:
+            models.append(str(model_id))
+    return models
+
+
+def pick_server_model(models: List[str], interactive: bool) -> Optional[str]:
+    """Use the only model, or let the user pick one from a numbered list (interactive only)."""
+    if not models:
+        return None
+    if len(models) == 1:
+        return models[0]
+    if not interactive:
+        return None
+    choice = prompt_choice_custom("Choose the model to use for captions:", models, default_idx=1)
+    return models[choice - 1]
+
+
 def query_local_vlm(image_path: Path, url: str, model: str, max_words: int = 5) -> str:
-    """Send cropped image to local LLM / VLM endpoint for a concise description with diagnostic error reporting."""
+    """Send one image to an OpenAI-compatible server for a short caption."""
     try:
         with open(image_path, "rb") as f:
             b64_data = base64.b64encode(f.read()).decode("utf-8")
@@ -493,26 +836,22 @@ def query_local_vlm(image_path: Path, url: str, model: str, max_words: int = 5) 
             "temperature": 0.1
         }
 
-        endpoint = url.rstrip("/")
-        if not endpoint.endswith("/chat/completions"):
-            endpoint = f"{endpoint}/chat/completions"
-
         req = urllib.request.Request(
-            endpoint,
+            f"{_api_base(url)}/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"}
         )
 
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=60) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             caption = data["choices"][0]["message"]["content"].strip()
             caption = re.sub(r'["\[\]\n\r]', '', caption).strip()
             words = caption.split()
             if len(words) > max_words:
                 caption = " ".join(words[:max_words])
-            return caption
+            return caption or "RPG Illustration"
     except Exception as e:
-        print(f"\n  ⚠️ Local VLM warning ({e}). Falling back to standard alt-text.", file=sys.stderr)
+        print(f"\n  ⚠️ AI server caption warning ({e}). Using standard alt-text.", file=sys.stderr)
         return "RPG Illustration"
 
 
@@ -520,31 +859,37 @@ def query_local_vlm(image_path: Path, url: str, model: str, max_words: int = 5) 
 # Converter & Pipeline Options Builder
 # ---------------------------------------------------------------------------
 
-def build_converter(args: argparse.Namespace) -> DocumentConverter:
-    """Construct DocumentConverter with either Modular Pipeline or Granite Docling VLM (258M or v2 500M)."""
-    if args.pipeline in VLM_PIPELINES:
+def caption_prompt(words: int) -> str:
+    return f"Describe this RPG art or map in {words} words or less."
+
+
+def build_converter(args: argparse.Namespace, pipeline: str) -> DocumentConverter:
+    """Construct a DocumentConverter for one pipeline: "modular", "granite-v2" or "granite-v2-2b"."""
+    captions_builtin = not args.no_images and args.vlm == "smolvlm"
+    install_model_download_filter()
+
+    if pipeline in VLM_PIPELINES:
         vlm_opts = VlmPipelineOptions()
 
         use_mlx = args.device in ("mps", "auto") and is_mlx_available()
 
-        if args.pipeline == "granite-v2":
-            # Granite Docling v2 500M (DocLang) via Docling's preset; MLX on Apple Silicon, Transformers otherwise
-            vlm_opts.vlm_options = VlmConvertOptions.from_preset(
-                "granite_docling_v2_500m",
-                engine_options=MlxVlmEngineOptions() if use_mlx else TransformersVlmEngineOptions(),
-            )
-        elif use_mlx:
-            vlm_opts.vlm_options = vlm_model_specs.GRANITEDOCLING_MLX
-        else:
-            vlm_opts.vlm_options = vlm_model_specs.GRANITEDOCLING_TRANSFORMERS
+        # Granite Docling v2 (DocLang) via Docling's preset; MLX on Apple Silicon, Transformers otherwise
+        vlm_opts.vlm_options = VlmConvertOptions.from_preset(
+            VLM_PRESETS[pipeline],
+            engine_options=MlxVlmEngineOptions() if use_mlx else TransformersVlmEngineOptions(),
+        )
 
-        # Clean cross-platform accelerator device handling
         vlm_opts.accelerator_options = AcceleratorOptions(
             device=args.device,
             num_threads=args.threads
         )
         vlm_opts.generate_picture_images = not args.no_images
         vlm_opts.images_scale = args.scale
+
+        # Built-in captions (SmolVLM) run as a picture enrichment step after each page
+        vlm_opts.do_picture_description = captions_builtin
+        if captions_builtin:
+            vlm_opts.picture_description_options.prompt = caption_prompt(args.vlm_words)
 
         return DocumentConverter(
             format_options={
@@ -555,45 +900,16 @@ def build_converter(args: argparse.Namespace) -> DocumentConverter:
             }
         )
 
-    # Standard Modular Pipeline
+    # Digital PDFs: Docling layout + TableFormer, reading the PDF's own text (no OCR)
     opts = PdfPipelineOptions()
 
     opts.generate_picture_images = not args.no_images
     opts.images_scale = args.scale
+    opts.do_ocr = False
 
-    if not args.no_images and args.vlm == "smolvlm":
-        opts.do_picture_description = True
-        opts.picture_description_options.prompt = f"Describe this RPG art or map in {args.vlm_words} words or less."
-    else:
-        opts.do_picture_description = False
-
-    if args.ocr == "none":
-        opts.do_ocr = False
-    elif args.ocr == "docling":
-        opts.do_ocr = True
-        opts.ocr_options = RapidOcrOptions(
-            scale=args.ocr_scale,
-            mode=OcrMode.FULL_PAGE if args.force_ocr else OcrMode.DEFAULT
-        )
-    elif args.ocr == "apple":
-        opts.do_ocr = True
-        opts.ocr_options = OcrMacOptions(
-            scale=args.ocr_scale,
-            mode=OcrMode.FULL_PAGE if args.force_ocr else OcrMode.DEFAULT
-        )
-    elif args.ocr == "easyocr":
-        opts.do_ocr = True
-        opts.ocr_options = EasyOcrOptions(
-            lang=["en"],
-            scale=args.ocr_scale,
-            mode=OcrMode.FULL_PAGE if args.force_ocr else OcrMode.DEFAULT
-        )
-    elif args.ocr == "tesseract":
-        opts.do_ocr = True
-        opts.ocr_options = TesseractOcrOptions(
-            lang=["eng"],
-            mode=OcrMode.FULL_PAGE if args.force_ocr else OcrMode.DEFAULT
-        )
+    opts.do_picture_description = captions_builtin
+    if captions_builtin:
+        opts.picture_description_options.prompt = caption_prompt(args.vlm_words)
 
     if args.table_mode == "none":
         opts.do_table_structure = False
@@ -604,7 +920,7 @@ def build_converter(args: argparse.Namespace) -> DocumentConverter:
     opts.generate_table_images = args.table_images
 
     # Always enable the heading-hierarchy stage in the pipeline; it is switched on or off per
-    # document (auto / --headings / --no-headings) by set_heading_inference_active(), so mixed
+    # document (auto / --headings / --no-headings) by set_heading_mode(), so mixed
     # batches do not rebuild the pipeline.
     opts.heading_hierarchy_options = HeadingHierarchyOptions(enabled=True)
     install_heading_mode_switch()
@@ -628,276 +944,263 @@ def build_converter(args: argparse.Namespace) -> DocumentConverter:
 # Interactive Setup Wizard
 # ---------------------------------------------------------------------------
 
-def run_interactive_wizard(args: argparse.Namespace) -> argparse.Namespace:
-    """Walk user through interactive configuration prompts with preset support and validation."""
+def find_input_pdfs(input_dir: Path, file_arg: Optional[str] = None) -> List[Path]:
+    """The PDFs to convert: --file if given, otherwise every PDF in _input/."""
+    if file_arg:
+        target = input_dir / file_arg if not Path(file_arg).is_absolute() else Path(file_arg)
+        return [target]
+    return sorted(list(input_dir.glob("*.pdf")) + list(input_dir.glob("*.PDF")))
+
+
+def display_path(path: Path) -> str:
+    try:
+        return str(path.relative_to(BASE_DIR))
+    except ValueError:
+        return str(path)
+
+
+def ask_scan_quality(hardware_kind: str) -> str:
+    """Ask Standard vs Rough scan for scanned PDFs (warns before Rough scan on CPU-only computers)."""
+    choice = prompt_choice_custom(
+        "Scanned PDF detected. Choose a scan setting:",
+        [
+            "Standard (faster)",
+            "Rough scan (slower, more accurate)",
+        ],
+        default_idx=1,
+        prompt_label="Choice [DEFAULT=1]: "
+    )
+    if choice == 1:
+        return SCAN_STANDARD
+    if hardware_kind == HW_CPU:
+        print("  ⚠️ This computer has no GPU, so Rough scan will be very slow (it can take minutes per page).")
+        if not prompt_yn("   ↳ Use Rough scan anyway?", default_yes=False):
+            return SCAN_STANDARD
+    if not is_model_installed(get_model("granite-v2-2b")):
+        print("  ℹ️  Rough scan needs Granite Docling v2 (2B), up to 6 GB. It downloads before the conversion starts.")
+    return SCAN_ROUGH
+
+
+def ask_caption_server(args: argparse.Namespace) -> bool:
+    """Ask for the AI server address, check it responds and pick its model. False if the user gives up."""
+    print("   ↳ The model must be able to read images (a vision model).")
+    print("   ↳ Examples: " + ", ".join(f"{url} ({name})" for url, name in SERVER_EXAMPLES))
+    while True:
+        url = prompt_text("AI server address", "", prompt_prefix="   ↳")
+        if not url:
+            if not prompt_yn("   ↳ No address given. Try again?", default_yes=True):
+                return False
+            continue
+        try:
+            models = list_server_models(url)
+        except Exception as e:
+            print(f"  ⚠️ Couldn't reach {url} ({e}).")
+            if not prompt_yn("   ↳ Try a different address?", default_yes=True):
+                return False
+            continue
+        if not models:
+            print(f"  ⚠️ {url} responded but lists no models.")
+            if not prompt_yn("   ↳ Try a different address?", default_yes=True):
+                return False
+            continue
+        model = pick_server_model(models, interactive=True)
+        print(f"  ✔ Server responded. Using model: {model}")
+        args.vlm_url = url
+        args.vlm_model = model
+        return True
+
+
+def print_summary(args: argparse.Namespace, plan: List[Tuple[Path, str]], output_dir: Path) -> None:
+    """Print the before-you-start summary: files, detected type, captions, images, output."""
+    if args.no_images:
+        captions = "Off (images not kept)"
+    elif args.vlm == "smolvlm":
+        captions = "On (built-in SmolVLM)"
+    elif args.vlm == "local":
+        captions = f"On (your AI server: {args.vlm_model} at {args.vlm_url})"
+    else:
+        captions = "Off"
+    print("\n------------------------------------------------------------")
+    print("-- Ready to Convert")
+    print("------------------------------------------------------------")
+    for pdf_path, pipeline in plan:
+        print(f"  File        : {pdf_path.name}")
+        print(f"  Type        : {get_type_label(pipeline)}")
+        print(f"  Output      : {display_path(output_dir / pdf_path.stem)}/")
+    print(f"  Captions    : {captions}")
+    print(f"  Keep images : {'No' if args.no_images else 'Yes'}")
+    if getattr(args, "pages", None):
+        print(f"  Pages       : {args.pages}")
+
+
+def existing_outputs(plan: List[Tuple[Path, str]], output_dir: Path) -> List[Path]:
+    return [output_dir / p.stem for p, _ in plan if (output_dir / p.stem).exists()]
+
+
+def plan_conversions(pdf_files: List[Path], args: argparse.Namespace, detected: Optional[Dict[Path, str]] = None) -> List[Tuple[Path, str]]:
+    """Pick the pipeline for each PDF: --pipeline when set, otherwise from the detected PDF type."""
+    plan = []
+    for pdf in pdf_files:
+        if args.pipeline != PIPELINE_AUTO:
+            plan.append((pdf, args.pipeline))
+            continue
+        pdf_type = detected.get(pdf) if detected else None
+        if pdf_type is None:
+            pdf_type = detect_pdf_type(pdf)
+        plan.append((pdf, pipeline_for(pdf_type, getattr(args, "scan_quality", SCAN_STANDARD))))
+    return plan
+
+
+def run_interactive_wizard(args: argparse.Namespace, input_dir: Path, output_dir: Path, hardware_kind: str) -> Tuple[argparse.Namespace, List[Tuple[Path, str]]]:
+    """Walk the user through the setup prompts. Returns the settings and the per-PDF plan."""
     print("=" * 60)
     print("             RPG2MD - Interactive Setup Wizard              ")
     print("=" * 60)
 
     presets_dir = get_presets_dir()
     available_presets = list_presets(presets_dir)
+    preset_loaded = False
 
-    # 1. Wizard Mode
-    mode_options = [
-        "Standard Setup (Essential settings)",
-        "Advanced Setup (More granular control)"
-    ]
+    # 1. Saved presets (only asked when the user has saved some)
     if available_presets:
-        mode_options.append("Load a Saved Preset (from ./presets/)")
+        options = ["No, choose settings now"]
+        for p in available_presets:
+            desc = read_preset_description(p)
+            options.append(f"{p.stem}" + (f" - {desc}" if desc else ""))
+        p_choice = prompt_choice_custom("Use a saved preset?", options, default_idx=1)
+        if p_choice > 1:
+            chosen = available_presets[p_choice - 2]
+            args = load_preset_file(chosen, args)
+            preset_loaded = True
+            print(f"\n✔ Loaded preset '{chosen.stem}'.")
 
-    mode_choice = prompt_choice_custom(
-        "Select Wizard Mode:",
-        mode_options,
-        default_idx=1,
-        prompt_label="Choice [DEFAULT=1]: "
-    )
-
-    # Handle Preset Loading
-    if mode_choice == 3 and available_presets:
-        p_choice = prompt_choice_custom(
-            "Select Preset to Load:",
-            [p.stem for p in available_presets],
+    is_advanced = False
+    if not preset_loaded:
+        mode_choice = prompt_choice_custom(
+            "Select Wizard Mode:",
+            [
+                "Standard Setup (Essential settings)",
+                "Advanced Setup (More granular control)"
+            ],
             default_idx=1,
             prompt_label="Choice [DEFAULT=1]: "
         )
-        chosen_preset = available_presets[p_choice - 1]
-        args = load_preset_file(chosen_preset, args)
-        print(f"\n✔ Loaded preset '{chosen_preset.stem}' successfully!")
+        is_advanced = (mode_choice == 2)
 
-        print("\n------------------------------------------------------------")
-        print("-- Final Confirmation")
-        print("------------------------------------------------------------\n")
-        args.overwrite = prompt_yn("Overwrite existing files in _output/?", default_yes=False)
+    # 2. Find the PDFs and detect their type
+    pdf_files = find_input_pdfs(input_dir, args.file)
+    while not pdf_files:
+        print(f"\nNo PDF files found in '{input_dir.name}/'. Place PDFs there first.")
+        if not prompt_yn("Check again?", default_yes=True):
+            sys.exit(0)
+        pdf_files = find_input_pdfs(input_dir, args.file)
+    missing = [p for p in pdf_files if not p.exists()]
+    if missing:
+        print(f"Error: Specified file not found: {missing[0]}", file=sys.stderr)
+        sys.exit(1)
 
-        print("\n" + "=" * 60)
-        print("Configuration complete! Starting conversion...")
-        print("=" * 60 + "\n")
-        return args
+    detected: Dict[Path, str] = {}
+    if args.pipeline == PIPELINE_AUTO:
+        print(f"\nChecking {len(pdf_files)} PDF{'s' if len(pdf_files) != 1 else ''} in {input_dir.name}/...")
+        for pdf in pdf_files:
+            detected[pdf] = detect_pdf_type(pdf)
+            print(f"  • {pdf.name}: {'Scanned' if detected[pdf] == PDF_SCANNED else 'Digital'}")
 
-    is_advanced = (mode_choice == 2)
+    # 3. Scanned PDFs: Standard or Rough scan
+    if PDF_SCANNED in detected.values() and not (preset_loaded and getattr(args, "scan_quality", None)):
+        args.scan_quality = ask_scan_quality(hardware_kind)
 
-    # 2. Pipeline Engine
-    pipeline_choice = prompt_choice_custom(
-        "Select Pipeline Engine:",
-        [
-            "Modular Pipeline (Fastest vector text + OCR; best for modern PDFs)",
-            "VLM Passover (End-to-end neural vision; best for complex/legacy/scans)",
-            "VLM Passover v2 (Granite Docling v2 500M; higher accuracy, MLX on Apple Silicon)"
-        ],
-        default_idx=1,
-        prompt_label="Choice [DEFAULT=1]: "
-    )
-    args.pipeline = {1: "modular", 2: "granite", 3: "granite-v2"}[pipeline_choice]
-
-    # 3. Image Resolution Scale
-    scale_choice = prompt_choice_custom(
-        "Image Resolution Scale:",
-        [
-            "3.0x Higher Resolution",
-            "2.0x Standard Resolution",
-            "1.0x Lower-Resolution",
-            "Custom Scale Factor",
-            "Discard all images"
-        ],
-        default_idx=1,
-        prompt_label="Choice [DEFAULT=1]: "
-    )
-    if scale_choice == 1:
-        args.scale = 3.0
-        args.no_images = False
-    elif scale_choice == 2:
-        args.scale = 2.0
-        args.no_images = False
-    elif scale_choice == 3:
-        args.scale = 1.0
-        args.no_images = False
-    elif scale_choice == 4:
-        args.scale = prompt_float("Enter Custom Scale Factor", 3.0, prompt_prefix="   ↳")
-        args.no_images = False
-    elif scale_choice == 5:
-        args.no_images = True
-
-    # 4. Vision AI for Image Descriptions (Alt-Text)
-    if not args.no_images:
-        if args.pipeline == "modular":
-            vlm_choice = prompt_choice_custom(
-                "Vision AI for Image Descriptions (Alt-Text):",
-                [
-                    "SmolVLM-256M (Fastest built-in model)",
-                    "Local LLM via Endpoint (e.g. Qwen2.5-VL)",
-                    "None: Standard `![Image](link)`"
-                ],
-                default_idx=1,
-                prompt_label="Choice [DEFAULT=1]: "
-            )
-            if vlm_choice == 1:
+    if not preset_loaded:
+        # 4. Captions
+        caption_choice = prompt_choice_custom(
+            "Write a caption for each image?",
+            [
+                "Yes, built-in (SmolVLM-256M)",
+                "Use my own AI server (OpenAI-compatible)",
+                "No"
+            ],
+            default_idx=1,
+            prompt_label="Choice [DEFAULT=1]: "
+        )
+        if caption_choice == 1:
+            args.vlm = "smolvlm"
+        elif caption_choice == 2:
+            args.vlm = "local"
+            if not ask_caption_server(args):
+                print("  ↳ Using built-in captions (SmolVLM-256M) instead.")
                 args.vlm = "smolvlm"
-                args.vlm_words = 5
-            elif vlm_choice == 2:
-                args.vlm = "local"
-                args.vlm_url = prompt_text("Local VLM Endpoint URL (e.g. http://127.0.0.1:8888/v1)", args.vlm_url, prompt_prefix="       ↳")
-                args.vlm_model = prompt_text("Local Model ID (e.g. Qwen2.5-VL-7B-Instruct-GGUF)", args.vlm_model, prompt_prefix="       ↳")
-                args.vlm_words = prompt_int("Max Words per Alt-Text", 5, prompt_prefix="       ↳")
-            elif vlm_choice == 3:
-                args.vlm = "none"
         else:
-            # Granite VLM handles layout and extraction natively
-            vlm_choice = prompt_choice_custom(
-                "Vision AI for Image Descriptions (Alt-Text):  (VLM Passover)",
+            args.vlm = "none"
+
+        # 5. Advanced Settings
+        if is_advanced:
+            print("\n------------------------------------------------------------")
+            print("-- Advanced Settings")
+            print("------------------------------------------------------------")
+
+            args.no_images = not prompt_yn("\nKeep images?", default_yes=True)
+
+            current_headings = normalize_headings_setting(getattr(args, "no_headings", HEADINGS_AUTO))
+            headings_default_idx = {HEADINGS_AUTO: 1, False: 2, True: 3}[current_headings]
+            headings_choice = prompt_choice_custom(
+                "Heading Levels (heading hierarchy):",
                 [
-                    "None: Standard `![Image](link)`",
-                    "Local LLM via Endpoint (e.g. Qwen2.5-VL)"
+                    "Auto (levels from PDF bookmarks, else heading numbering, else font sizes)",
+                    "Always on (Docling's own inference: bookmarks, numbering and font style)",
+                    "Always off (flat ## headings)"
                 ],
-                default_idx=1,
-                prompt_label="Choice [DEFAULT=1]: "
+                default_idx=headings_default_idx,
+                prompt_label=f"Choice [DEFAULT={headings_default_idx}]: "
             )
-            if vlm_choice == 1:
-                args.vlm = "none"
-            elif vlm_choice == 2:
-                args.vlm = "local"
-                args.vlm_url = prompt_text("Local VLM Endpoint URL (e.g. http://127.0.0.1:8888/v1)", args.vlm_url, prompt_prefix="       ↳")
-                args.vlm_model = prompt_text("Local Model ID (e.g. Qwen2.5-VL-7B-Instruct-GGUF)", args.vlm_model, prompt_prefix="       ↳")
-                args.vlm_words = prompt_int("Max Words per Alt-Text", 5, prompt_prefix="       ↳")
-    else:
-        args.vlm = "none"
+            args.no_headings = {1: HEADINGS_AUTO, 2: False, 3: True}[headings_choice]
 
-    # 5. OCR Engine (Shown for Modular Pipeline)
-    if args.pipeline == "modular":
-        ocr_choice = prompt_choice_custom(
-            "OCR Engine:  (Shown for Standard Pipeline)",
-            [
-                "None (Digital text; fastest, most accurate for modern PDFs)",
-                "Docling Default (Built-in RapidOCR; good for majority of PDFs)",
-                "Apple Vision Framework (Neural Engine; better OCR accuracy)",
-                "EasyOCR (Built-in PyTorch; best for legacy PDFs/scans)",
-                "Tesseract OCR (Open source OCR engine)"
-            ],
-            default_idx=1,
-            prompt_label="Choice [DEFAULT=1]: "
-        )
-        ocr_map = {1: "none", 2: "docling", 3: "apple", 4: "easyocr", 5: "tesseract"}
-        args.ocr = ocr_map[ocr_choice]
-    else:
-        args.ocr = "none"
+    # 6. Summary, overwrite (only when output exists), save preset, Enter to start
+    plan = plan_conversions(pdf_files, args, detected)
+    print_summary(args, plan, output_dir)
 
-    # 6. Advanced Settings
-    if is_advanced:
-        print("\n------------------------------------------------------------")
-        print("-- Advanced Settings (Only shown if [2] Advanced was chosen)")
-        print("------------------------------------------------------------\n")
+    existing = existing_outputs(plan, output_dir)
+    if existing:
+        names = ", ".join(f"{display_path(p)}/" for p in existing)
+        args.overwrite = prompt_yn(f"\nOutput already exists ({names}). Overwrite?", default_yes=False)
 
-        current_headings = normalize_headings_setting(getattr(args, "no_headings", HEADINGS_AUTO))
-        headings_default_idx = {HEADINGS_AUTO: 1, False: 2, True: 3}[current_headings]
-        headings_choice = prompt_choice_custom(
-            "Heading Levels (heading hierarchy):",
-            [
-                "Auto (levels from PDF bookmarks, else heading numbering, else font sizes)",
-                "Always on (Docling's own inference: bookmarks, numbering and font style)",
-                "Always off (flat ## headings)"
-            ],
-            default_idx=headings_default_idx,
-            prompt_label=f"Choice [DEFAULT={headings_default_idx}]: "
-        )
-        args.no_headings = {1: HEADINGS_AUTO, 2: False, 3: True}[headings_choice]
-
-        if not args.no_images:
-            naming_choice = prompt_choice_custom(
-                "Image Naming Scheme:",
-                [
-                    '"img_001.png"',
-                    '"<YourPrefix>_001.png"',
-                    '"<PreviousHeading>_001.png"'
-                ],
-                default_idx=1,
-                prompt_label="Choice [DEFAULT=1]: "
-            )
-            if naming_choice == 1:
-                args.naming_scheme = "sequential"
-                args.custom_prefix = "img"
-            elif naming_choice == 2:
-                args.naming_scheme = "custom"
-                args.custom_prefix = prompt_text("Enter Custom Prefix", "img", prompt_prefix="   ↳")
-            elif naming_choice == 3:
-                args.naming_scheme = "heading"
-
-        args.table_images = prompt_yn("Save snapshot images of tables as assets?", default_yes=False)
-
-        if args.pipeline == "modular" and args.ocr != "none":
-            args.force_ocr = prompt_yn("Force full-page OCR across all pages?", default_yes=False)
-
-        while True:
-            page_range_input = prompt_text("Page Range (e.g. '1-10', '5', or Enter for All)", "all")
-            try:
-                parse_page_range(page_range_input)
-                args.pages = page_range_input if page_range_input.lower() != "all" else None
-                break
-            except ValueError as e:
-                print(f"  ⚠️ {e} Please try again.")
-
-        if args.pipeline == "modular":
-            table_choice = prompt_choice_custom(
-                "Table Recognition Mode:  (Standard Pipeline)",
-                [
-                    "Accurate (IBM TableFormer; best for complex tables)",
-                    "Fast (Grid matching)",
-                    "None (Treat tables as text)"
-                ],
-                default_idx=1,
-                prompt_label="Choice [DEFAULT=1]: "
-            )
-            args.table_mode = {1: "accurate", 2: "fast", 3: "none"}[table_choice]
-
-        device_choice = prompt_choice_custom(
-            "Compute Accelerator Device:",
-            [
-                "Auto (Detect Best Available)",
-                "Apple Silicon MPS (Metal Performance Shaders)",
-                "CPU"
-            ],
-            default_idx=1,
-            prompt_label="Choice [DEFAULT=1]: "
-        )
-        args.device = {1: "auto", 2: "mps", 3: "cpu"}[device_choice]
-
-        optimal_threads = get_optimal_threads()
-        args.threads = prompt_int("Worker CPU Threads", optimal_threads, prompt_prefix=f"[Auto Detected={optimal_threads}]")
-
-    # 7. Save Settings as Preset Option
-    save_preset_choice = prompt_yn("\nSave these settings as a reusable preset?", default_yes=False)
-    if save_preset_choice:
+    if prompt_yn("\nSave these settings as a preset?", default_yes=False):
         preset_name = prompt_text("Enter Preset Name", "my_preset", prompt_prefix="   ↳")
         preset_desc = prompt_text("Enter Optional Description", "", prompt_prefix="   ↳")
         saved_path = save_preset(preset_name, args, presets_dir, description=preset_desc)
         print(f"  ✔ Preset saved as 'presets/{saved_path.name}'")
 
-    # 8. Final Confirmation: Overwrite
-    print("\n------------------------------------------------------------")
-    print("-- Final Confirmation")
-    print("------------------------------------------------------------\n")
-    args.overwrite = prompt_yn("Overwrite existing files in _output/?", default_yes=False)
-
-    print("\n" + "=" * 60)
-    print("Configuration complete! Starting conversion...")
-    print("=" * 60 + "\n")
-    return args
+    try:
+        input("\nPress Enter to start (Ctrl+C to cancel)...")
+    except EOFError:
+        pass
+    print()
+    return args, plan
 
 
 # ---------------------------------------------------------------------------
-# Post-Processing: Per-Document Asset Isolation & Heading-Based Naming
+# Post-Processing: Per-Document Asset Isolation & Image Naming
 # ---------------------------------------------------------------------------
+
+def image_number_width(total_images: int) -> int:
+    """Digits for the running image number: 3 (001), or more when a book has over 999 images."""
+    return max(3, len(str(max(total_images, 1))))
+
 
 def postprocess_assets_and_links(
     md_path: Path,
     raw_assets_dir: Path,
     target_assets_dir: Path,
-    naming_scheme: str,
-    custom_prefix: str,
     vlm_mode: str,
-    vlm_url: str,
-    vlm_model: str,
+    vlm_url: Optional[str],
+    vlm_model: Optional[str],
     vlm_words: int
 ) -> int:
-    """Isolate assets into _output/<DocName>/_assets/ and normalize links in markdown."""
+    """Move images into _output/<DocName>/_assets/, name them and rewrite the Markdown links.
+
+    Every image name starts with one running number for the whole book, then the heading above
+    the image: 001_combat_rules.png, 002_ancient_red_dragon.png. Images before the first heading
+    use "img" (001_img.png). Numbers widen past 3 digits when a book has over 999 images.
+    """
     if not md_path.exists():
         return 0
 
@@ -915,45 +1218,31 @@ def postprocess_assets_and_links(
         return 0
 
     raw_images_by_name = {img.name: img for img in raw_images}
+    width = image_number_width(len(raw_images))
 
     image_counter = 1
-    heading_counters: Dict[str, int] = {}
-    current_heading = "cover"
+    current_heading = "img"
 
-    lines = content.splitlines()
     raw_to_new_name: Dict[str, Tuple[str, str]] = {}
 
-    for line in lines:
+    for line in content.splitlines():
         heading_match = re.match(r'^(#{1,6})\s+(.+)$', line.strip())
         if heading_match:
             current_heading = slugify(heading_match.group(2))
 
-        img_matches = re.finditer(r'!\[(.*?)\]\(([^)]+)\)', line)
-        for img_match in img_matches:
+        for img_match in re.finditer(r'!\[(.*?)\]\(([^)]+)\)', line):
             # Match on exact basename to avoid partial matches (e.g. 'img_1.png' vs 'raw_img_10.png')
-            target_name = Path(img_match.group(2)).name
-            raw_img = raw_images_by_name.get(target_name)
-            if raw_img is not None:
-                raw_name = raw_img.name
-                if raw_name not in raw_to_new_name:
-                    if naming_scheme == "heading":
-                        heading_counters[current_heading] = heading_counters.get(current_heading, 0) + 1
-                        count_val = heading_counters[current_heading]
-                        clean_name = f"{current_heading}_{count_val:03d}{raw_img.suffix}"
-                    elif naming_scheme == "custom":
-                        clean_name = f"{custom_prefix}_{image_counter:03d}{raw_img.suffix}"
-                    else:
-                        clean_name = f"img_{image_counter:03d}{raw_img.suffix}"
-
-                    rel_link = f"_assets/{clean_name}"
-                    raw_to_new_name[raw_name] = (clean_name, rel_link)
-                    image_counter += 1
+            raw_img = raw_images_by_name.get(Path(img_match.group(2)).name)
+            if raw_img is not None and raw_img.name not in raw_to_new_name:
+                clean_name = f"{image_counter:0{width}d}_{current_heading}{raw_img.suffix}"
+                raw_to_new_name[raw_img.name] = (clean_name, f"_assets/{clean_name}")
+                image_counter += 1
 
     for idx, raw_img in enumerate(raw_images, 1):
         if raw_img.name in raw_to_new_name:
             clean_name, rel_link = raw_to_new_name[raw_img.name]
         else:
-            clean_name = f"img_{image_counter:03d}{raw_img.suffix}"
+            clean_name = f"{image_counter:0{width}d}_img{raw_img.suffix}"
             rel_link = f"_assets/{clean_name}"
             image_counter += 1
 
@@ -963,7 +1252,7 @@ def postprocess_assets_and_links(
 
         if vlm_mode == "local":
             if sys.stdout.isatty():
-                sys.stdout.write(f"\r  ↳ [Image {idx}/{len(raw_images)}] Generating VLM alt-text for '{clean_name}'...   ")
+                sys.stdout.write(f"\r  ↳ [Image {idx}/{len(raw_images)}] Writing caption for '{clean_name}'...   ")
                 sys.stdout.flush()
             alt_text = query_local_vlm(dest_img_path, vlm_url, vlm_model, vlm_words)
         else:
@@ -972,9 +1261,9 @@ def postprocess_assets_and_links(
         old_ref_pattern = re.escape(raw_img.name)
         def _replace_alt(m):
             existing = (m.group(1) or "").strip()
-            # Local VLM always supplies fresh alt-text; otherwise preserve any
-            # existing caption (e.g. Docling/SmolVLM descriptions) and only
-            # fall back to generic text when the caption is empty.
+            # Your AI server always supplies a fresh caption; otherwise keep any existing
+            # caption (the built-in SmolVLM captions) and only fall back to generic text
+            # when the caption is empty.
             new_alt = alt_text if vlm_mode == "local" else (existing or alt_text)
             return f'![{new_alt}]({rel_link})'
         content = re.sub(
@@ -1284,6 +1573,8 @@ def describe_heading_result(doc: DoclingDocument, mode: str) -> Tuple[bool, List
                 f"Heading numbering found ({_heading_report['numbered']} of {_heading_report['total']} "
                 "headings numbered): using heading levels from numbers"
             )
+        elif _heading_report.get("method") == "vlm":
+            notes.append("No usable heading numbering: using the heading levels Granite Docling read from the page")
         else:
             notes.append("No usable heading numbering: using font-size heading levels")
 
@@ -1395,16 +1686,78 @@ class TrueLevelMarkdownTextSerializer(MarkdownTextSerializer):
         return f"{num_hashes * '#'} {text}"
 
 
-def save_markdown_true_heading_levels(
+# Leading phrases SmolVLM tends to put before the actual caption ("This is a map of ...").
+_CAPTION_PREAMBLE_RE = re.compile(
+    r"^(?:(?:this|it)\s+is\s+(?:an?\s+)?(?:rpg\s+)?(?:art|map|image|picture|illustration|drawing|diagram)"
+    r"(?:\s+or\s+(?:an?\s+)?(?:art|map|image|picture))?(?:\s+(?:of|in\s+which|showing|that\s+shows|with))?"
+    r"|the\s+(?:image|picture|art|map)\s+(?:shows|depicts|features)"
+    r"|(?:an?\s+)?(?:image|picture)\s+of)\s*[:,]?\s*",
+    re.IGNORECASE,
+)
+
+
+def clean_caption(text: str, max_words: int) -> str:
+    """Turn a model's picture description into short alt-text: drop a leading "This is a map of",
+    brackets and line breaks, keep at most max_words words."""
+    text = re.sub(r"[\[\]\n\r\"]", " ", text or "").strip()
+    text = re.sub(r"<[^<>]{1,40}>", " ", text).strip()  # model tokens such as <end_of_utterance>
+    text = re.sub(r"^\d+[.)]\s+", "", text)
+    text = _CAPTION_PREAMBLE_RE.sub("", text).strip()
+    words = text.split()
+    if max_words > 0 and len(words) > max_words:
+        words = words[:max_words]
+    text = " ".join(words).strip(" .,;:")
+    return text[:1].upper() + text[1:] if text else ""
+
+
+def picture_description(item: Any) -> str:
+    """The description (caption) a picture-description model attached to a picture, if any."""
+    meta = getattr(item, "meta", None)
+    desc = getattr(meta, "description", None) if meta is not None else None
+    if desc is not None and getattr(desc, "text", None):
+        return desc.text
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # "annotations" is deprecated in docling-core (older documents only)
+        annotations = getattr(item, "annotations", None) or []
+    for ann in annotations:
+        if getattr(ann, "kind", None) == "description" and getattr(ann, "text", None):
+            return ann.text
+    return ""
+
+
+class CaptionAltPictureSerializer(MarkdownPictureSerializer):
+    """Markdown picture serializer that puts the picture's caption into the image alt-text
+    (![A red dragon](...)) instead of a separate paragraph after the image."""
+
+    max_words: int = 5
+
+    def _serialize_image_part(self, item, doc, image_mode, image_placeholder, **kwargs):
+        res = super()._serialize_image_part(item=item, doc=doc, image_mode=image_mode, image_placeholder=image_placeholder, **kwargs)
+        caption = clean_caption(picture_description(item), self.max_words)
+        if caption and res.text.startswith("![Image]("):
+            res = create_ser_result(text=f"![{caption}]" + res.text[len("![Image]"):], span_source=item)
+        return res
+
+
+# Picture meta written into the Markdown as separate paragraphs by Docling; RPG2MD puts the
+# description into the alt-text instead and leaves the picture class ("Other", ...) out.
+_BLOCKED_PICTURE_META = {"description", "classification"}
+
+
+def save_markdown(
     doc: DoclingDocument,
     filename: Path,
     artifacts_dir: Path,
     image_mode: ImageRefMode,
+    true_levels: bool = False,
+    caption_words: int = 5,
 ) -> None:
-    """Save a DoclingDocument as Markdown with headings at Docling's true level.
+    """Save a DoclingDocument as Markdown.
 
-    Mirrors DoclingDocument.save_as_markdown() (same artifact handling and Markdown
-    parameters), but serializes with TrueLevelMarkdownTextSerializer.
+    Mirrors DoclingDocument.save_as_markdown() (same artifact handling), with two changes:
+    image captions go into the alt-text (CaptionAltPictureSerializer), and with true_levels the
+    headings are written at Docling's true level (TrueLevelMarkdownTextSerializer) instead of
+    Docling's flat default.
     """
     filename = Path(filename)
     artifacts_dir, reference_path = doc._get_output_paths(filename, artifacts_dir)
@@ -1414,19 +1767,80 @@ def save_markdown_true_heading_levels(
 
     new_doc = doc._make_copy_with_refmode(artifacts_dir, image_mode, None, reference_path=reference_path)
 
+    picture_serializer = CaptionAltPictureSerializer()
+    picture_serializer.max_words = caption_words
     serializer = MarkdownDocSerializer(
         doc=new_doc,
-        text_serializer=TrueLevelMarkdownTextSerializer(),
-        params=MarkdownParams(image_mode=image_mode),
+        text_serializer=TrueLevelMarkdownTextSerializer() if true_levels else MarkdownTextSerializer(),
+        picture_serializer=picture_serializer,
+        params=MarkdownParams(image_mode=image_mode, blocked_meta_names=set(_BLOCKED_PICTURE_META)),
     )
     filename.write_text(serializer.serialize().text, encoding="utf-8")
 
+
+def save_markdown_true_heading_levels(
+    doc: DoclingDocument,
+    filename: Path,
+    artifacts_dir: Path,
+    image_mode: ImageRefMode,
+) -> None:
+    """Save a DoclingDocument as Markdown with headings at Docling's true level."""
+    save_markdown(doc, filename, artifacts_dir, image_mode, true_levels=True)
+
+
+# ---------------------------------------------------------------------------
+# Heading Levels for Granite Docling v2 Output
+# ---------------------------------------------------------------------------
+
+def read_pdf_outline(pdf_path: Path) -> Optional[list]:
+    """Read the PDF bookmark outline in Docling's format (for the heading-hierarchy bookmark signal)."""
+    try:
+        import pypdfium2
+        from docling.backend.pypdfium2_backend import extract_outline_from_pdfium
+        pdoc = pypdfium2.PdfDocument(str(pdf_path))
+        try:
+            return extract_outline_from_pdfium(pdoc)
+        finally:
+            pdoc.close()
+    except Exception:
+        return None
+
+
+def apply_vlm_heading_levels(doc: DoclingDocument, mode: str, pdf_path: Path) -> None:
+    """Run the heading-level cascade on a Granite Docling v2 document.
+
+    The Granite pipeline has no heading-hierarchy stage and no font sizes, so: bookmarks (and,
+    when forced on, heading numbering) go through Docling's HeadingHierarchyModel after
+    conversion; in auto mode without bookmarks our heading-numbering rule runs, and when the
+    numbering is not usable the levels Granite Docling read from the page are kept.
+    """
+    if mode == HEADING_MODE_OFF:
+        return
+    if mode in (HEADING_MODE_FORCED, HEADING_MODE_BOOKMARKS):
+        try:
+            from docling.models.stages.heading_hierarchy.heading_hierarchy_model import HeadingHierarchyModel
+            options = HeadingHierarchyOptions(enabled=True, use_style=False)
+            HeadingHierarchyModel(options).assign_heading_levels(doc, parsed_pages=None, outline=read_pdf_outline(pdf_path))
+        except Exception as e:
+            print(f"  ⚠️ Heading levels from bookmarks failed ({e}); keeping Granite Docling's levels.", file=sys.stderr)
+        return
+    report = assign_levels_from_numbering(doc)
+    if report is not None:
+        _heading_report.update(method="numbering", **report)
+    else:
+        _heading_report.update(method="vlm")
+
+
+# ---------------------------------------------------------------------------
+# Conversion
+# ---------------------------------------------------------------------------
 
 def convert_single_pdf(
     pdf_path: Path,
     output_dir: Path,
     converter: DocumentConverter,
-    args: argparse.Namespace
+    args: argparse.Namespace,
+    pipeline: str = "modular",
 ) -> bool:
     """Convert one PDF document into a self-contained project folder with Markdown and _assets/."""
     doc_stem = pdf_path.stem
@@ -1439,7 +1853,7 @@ def convert_single_pdf(
 
     total_pages = get_pdf_page_count(pdf_path)
     page_info = f" ({total_pages} pages)" if total_pages > 0 else ""
-    print(f"\n▶ Processing: {pdf_path.name}{page_info}")
+    print(f"\n▶ Processing: {pdf_path.name}{page_info} | Type: {get_type_label(pipeline)}")
     start_time = time.time()
 
     doc_project_dir.mkdir(parents=True, exist_ok=True)
@@ -1461,35 +1875,30 @@ def convert_single_pdf(
         print(f"  ❌ Error parsing page range: {e}", file=sys.stderr)
         return False
 
-    pipeline_label = get_pipeline_label(args.pipeline)
+    pipeline_label = get_pipeline_label(pipeline)
 
     heading_mode, heading_note = resolve_heading_mode(
         getattr(args, "no_headings", HEADINGS_AUTO), pdf_path
     )
     set_heading_mode(heading_mode)
+    if pipeline in VLM_PIPELINES and heading_mode == HEADING_MODE_FALLBACK:
+        heading_note = "No bookmarks found: trying heading numbering, then Granite Docling's own levels"
     print(f"  🔖 {heading_note}")
 
     try:
-        with LiveActivityStatus(f"Converting with {pipeline_label} (Neural Layout & Tables)..."):
+        with LiveActivityStatus(f"Converting with {pipeline_label}"):
             result = converter.convert(str(pdf_path), page_range=page_range)
             doc = result.document
+            if pipeline in VLM_PIPELINES:
+                apply_vlm_heading_levels(doc, heading_mode, pdf_path)
             use_heading_levels, heading_notes = describe_heading_result(doc, heading_mode)
 
-            if not use_heading_levels:
-                # Flat ## headings (Docling's own Markdown export, as in 1.3.x)
-                doc.save_as_markdown(
-                    filename=out_md,
-                    artifacts_dir=temp_raw_assets,
-                    image_mode=ImageRefMode.REFERENCED if not args.no_images else ImageRefMode.PLACEHOLDER
-                )
-            else:
-                # Heading levels on: write each heading at Docling's true level
-                save_markdown_true_heading_levels(
-                    doc=doc,
-                    filename=out_md,
-                    artifacts_dir=temp_raw_assets,
-                    image_mode=ImageRefMode.REFERENCED if not args.no_images else ImageRefMode.PLACEHOLDER,
-                )
+            image_mode = ImageRefMode.REFERENCED if not args.no_images else ImageRefMode.PLACEHOLDER
+            # Flat ## headings (as Docling writes them), or each heading at its true level
+            save_markdown(
+                doc=doc, filename=out_md, artifacts_dir=temp_raw_assets, image_mode=image_mode,
+                true_levels=use_heading_levels, caption_words=args.vlm_words,
+            )
 
         for note in heading_notes:
             print(f"  🔖 {note}")
@@ -1500,8 +1909,6 @@ def convert_single_pdf(
                 md_path=out_md,
                 raw_assets_dir=temp_raw_assets,
                 target_assets_dir=target_assets,
-                naming_scheme=getattr(args, "naming_scheme", "sequential"),
-                custom_prefix=getattr(args, "custom_prefix", "img"),
                 vlm_mode=args.vlm,
                 vlm_url=args.vlm_url,
                 vlm_model=args.vlm_model,
@@ -1523,9 +1930,9 @@ def convert_single_pdf(
         elapsed = time.time() - start_time
         processed_page_count = doc.num_pages() if hasattr(doc, "num_pages") else (total_pages or "N/A")
         print(f"  ✔ Finished '{pdf_path.name}' in {elapsed:.1f}s | Pages: {processed_page_count} | Images: {img_count}")
-        print(f"  📁 Project  : {doc_project_dir.relative_to(BASE_DIR) if doc_project_dir.is_relative_to(BASE_DIR) else doc_project_dir}/")
-        print(f"  📄 Markdown : {out_md.relative_to(BASE_DIR) if out_md.is_relative_to(BASE_DIR) else out_md}")
-        print(f"  🖼️  Assets   : {target_assets.relative_to(BASE_DIR) if target_assets.is_relative_to(BASE_DIR) else target_assets}/")
+        print(f"  📁 Project  : {display_path(doc_project_dir)}/")
+        print(f"  📄 Markdown : {display_path(out_md)}")
+        print(f"  🖼️  Assets   : {display_path(target_assets)}/")
         return True
 
     except Exception as e:
@@ -1536,7 +1943,34 @@ def convert_single_pdf(
         return False
 
 
-def main():
+def resolve_caption_server(args: argparse.Namespace, interactive: bool) -> bool:
+    """For --vlm local: check the server responds and pick its model when --vlm-model is not given."""
+    if not args.vlm_url:
+        examples = " or ".join(f"{url} ({name})" for url, name in SERVER_EXAMPLES)
+        print(f"Error: --vlm local needs the server address: --vlm-url, e.g. {examples}.", file=sys.stderr)
+        return False
+    try:
+        models = list_server_models(args.vlm_url)
+    except Exception as e:
+        print(f"Error: Couldn't reach the AI server at {args.vlm_url} ({e}).", file=sys.stderr)
+        return False
+    if args.vlm_model:
+        if models and args.vlm_model not in models:
+            print(f"  ⚠️ Model '{args.vlm_model}' isn't in the server's list ({', '.join(models)}); trying it anyway.")
+        return True
+    model = pick_server_model(models, interactive=interactive)
+    if model is None:
+        if models:
+            print(f"Error: The AI server has several models ({', '.join(models)}). Choose one with --vlm-model.", file=sys.stderr)
+        else:
+            print("Error: The AI server lists no models.", file=sys.stderr)
+        return False
+    args.vlm_model = model
+    print(f"  ✔ AI server responded. Captions will use model: {model}")
+    return True
+
+
+def build_parser() -> argparse.ArgumentParser:
     optimal_threads = get_optimal_threads()
 
     parser = argparse.ArgumentParser(
@@ -1546,49 +1980,65 @@ def main():
 
     # General & Wizard
     parser.add_argument("-v", "--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("-i", "--interactive", action="store_true", help="Launch interactive numbered setup wizard")
-    parser.add_argument("--preset", type=str, default=None, help="Load conversion settings from a named preset in presets/")
-    parser.add_argument("--download-models", action="store_true", help="Download all built-in AI models to local cache and exit")
+    parser.add_argument("-i", "--interactive", action="store_true", help="Launch the interactive setup wizard (also starts when no options are given)")
+    parser.add_argument("--preset", type=str, default=None, help="Load settings from a preset you saved in presets/")
+    parser.add_argument("--download-models", action="store_true", help="Show the model download screen (each model marked Installed / Not downloaded) and exit")
     parser.add_argument("--file", type=str, default=None, help="Convert a single specific PDF in _input/")
     parser.add_argument("--pages", type=str, default=None, help="Page range to convert (e.g. '1-10', '5', or 'all')")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing .md files and asset folders")
 
-    # Pipeline Engine
-    parser.add_argument("--pipeline", choices=["modular", "granite", "granite-v2", "vlm"], default="modular", help="Conversion pipeline engine")
+    # Pipeline (normally picked per PDF from the detected PDF type)
+    parser.add_argument("--pipeline", choices=list(PIPELINE_CHOICES), default=PIPELINE_AUTO, help="auto: detect each PDF (digital -> modular, scanned -> granite-v2). Override: modular (Docling Layout & Tables), granite-v2 (Granite Docling v2 500M), granite-v2-2b (Granite Docling v2 2B, Rough scan)")
 
-    # Image & Asset Settings
-    parser.add_argument("--scale", type=float, default=3.0, help="Image extraction resolution scale (3.0 = High-Res)")
-    parser.add_argument("--no-images", action="store_true", help="Disable image and map extraction")
-    parser.add_argument("--naming-scheme", choices=["sequential", "custom", "heading"], default="sequential", help="Image naming scheme")
-    parser.add_argument("--custom-prefix", type=str, default="img", help="Custom prefix if naming-scheme is custom")
+    # Images
+    parser.add_argument("--scale", type=float, default=3.0, help="Image resolution scale (3.0 = highest quality)")
+    parser.add_argument("--no-images", action="store_true", help="Don't keep images")
 
-    # Vision AI (Alt-Text)
-    parser.add_argument("--vlm", choices=["smolvlm", "local", "none"], default="smolvlm", help="Vision AI model for alt-text")
-    parser.add_argument("--vlm-url", type=str, default="http://127.0.0.1:8888/v1", help="Local VLM OpenAI-compatible API URL")
-    parser.add_argument("--vlm-model", type=str, default="Qwen2.5-VL-7B-Instruct-GGUF", help="Model name for local VLM")
-    parser.add_argument("--vlm-words", type=int, default=5, help="Max words for AI image description")
-
-    # OCR Engines (Modular Pipeline)
-    parser.add_argument("--ocr", choices=["none", "docling", "apple", "easyocr", "tesseract"], default="none", help="OCR backend engine")
-    parser.add_argument("--ocr-scale", type=float, default=3.0, help="Raster upscaling factor before OCR")
-    parser.add_argument("--force-ocr", action="store_true", help="Force full-page OCR across all pages")
+    # Captions (alt-text)
+    parser.add_argument("--vlm", choices=["smolvlm", "local", "none"], default="smolvlm", help="Image captions: smolvlm (built-in), local (your own OpenAI-compatible AI server), none")
+    parser.add_argument("--vlm-url", type=str, default=None, help="Your AI server address for --vlm local, e.g. http://localhost:11434/v1 (Ollama) or http://localhost:8000/v1 (oMLX)")
+    parser.add_argument("--vlm-model", type=str, default=None, help="Model on your AI server (picked automatically when the server has only one)")
+    parser.add_argument("--vlm-words", type=int, default=5, help="Max words per caption")
 
     # Tables & Structure
-    parser.add_argument("--table-mode", choices=["accurate", "fast", "none"], default="accurate", help="Table structure mode")
-    parser.add_argument("--table-images", action="store_true", help="Save visual snapshot images of tables")
-    parser.add_argument("--headings", dest="no_headings", action="store_const", const=False, default=argparse.SUPPRESS, help="Force Docling's heading hierarchy inference on, with headings written at Docling's true level (#, ##, ###, ...). Overrides the automatic heading-level detection")
-    parser.add_argument("--no-headings", dest="no_headings", action="store_const", const=True, default=HEADINGS_AUTO, help="Force heading hierarchy inference off (flat ## headings). Overrides the automatic heading-level detection. Without either flag, heading levels are automatic: PDF bookmarks first, then heading numbering (3, 3.2, 3.2.1), then font sizes; a console warning appears if the result is still flat")
+    parser.add_argument("--table-mode", choices=["accurate", "fast", "none"], default="accurate", help="Table structure mode (digital PDFs)")
+    parser.add_argument("--table-images", action="store_true", help="Also save snapshot images of tables")
+    parser.add_argument("--headings", dest="no_headings", action="store_const", const=False, default=argparse.SUPPRESS, help="Force heading levels on (Docling's inference, headings written at their true level #, ##, ###, ...). Overrides the automatic heading-level detection")
+    parser.add_argument("--no-headings", dest="no_headings", action="store_const", const=True, default=HEADINGS_AUTO, help="Force heading levels off (flat ## headings). Without either flag, heading levels are automatic: PDF bookmarks first, then heading numbering (3, 3.2, 3.2.1), then font sizes; a console warning appears if the result is still flat")
 
-    # Performance
-    parser.add_argument("--device", choices=["auto", "mps", "cpu", "cuda"], default="auto", help="Compute accelerator device")
+    # Performance (picked automatically)
+    parser.add_argument("--device", choices=["auto", "mps", "cpu", "cuda"], default="auto", help="Compute device")
     parser.add_argument("--threads", type=int, default=optimal_threads, help="Number of CPU worker threads")
 
-    # Offline download flag handler
-    if "--download-models" in sys.argv:
-        download_all_builtin_models()
-        sys.exit(0)
+    # Scan setting for detected scans (set by the wizard or a preset)
+    parser.set_defaults(scan_quality=SCAN_STANDARD)
+    return parser
 
-    # Preset pre-loading handler
+
+def print_batch_header(args: argparse.Namespace, input_dir: Path, output_dir: Path, pdf_count: int) -> None:
+    if args.no_images:
+        captions = "None (images not kept)"
+    elif args.vlm == "smolvlm":
+        captions = f"Built-in SmolVLM ({args.vlm_words} words max)"
+    elif args.vlm == "local":
+        captions = f"Your AI server: {args.vlm_model} ({args.vlm_words} words max)"
+    else:
+        captions = "Off"
+    print("=" * 60)
+    print(f"      RPG2MD v{__version__} - PDF to Markdown Batch Converter     ")
+    print("=" * 60)
+    print(f"📁 Input Directory  : {input_dir.name}/ ({pdf_count} PDF{'s' if pdf_count != 1 else ''})")
+    print(f"📁 Output Directory : {output_dir.name}/")
+    print(f"📄 Page Range       : {args.pages if args.pages else 'All Pages'}")
+    print(f"🖼️  Images           : {'Not kept' if args.no_images else f'Kept ({args.scale}x)'}")
+    print(f"🤖 Captions         : {captions}")
+    print("=" * 60)
+
+
+def main():
+    parser = build_parser()
+
+    # Preset pre-loading: preset values become the defaults, so flags still override them
     raw_args = sys.argv[1:]
     if "--preset" in raw_args:
         try:
@@ -1596,19 +2046,19 @@ def main():
             if p_idx + 1 < len(raw_args):
                 p_name = raw_args[p_idx + 1]
                 p_file = get_presets_dir() / (f"{p_name}.json" if not p_name.endswith(".json") else p_name)
-                temp_ns = argparse.Namespace()
-                temp_ns = load_preset_file(p_file, temp_ns)
+                if not p_file.exists():
+                    print(f"Error: Preset '{p_name}' not found in presets/.", file=sys.stderr)
+                    sys.exit(1)
+                temp_ns = load_preset_file(p_file, argparse.Namespace())
                 parser.set_defaults(**vars(temp_ns))
+        except SystemExit:
+            raise
         except Exception as e:
             print(f"Warning: Could not pre-load preset: {e}", file=sys.stderr)
 
-    # Wizard-First UX: If no arguments were passed, automatically launch the interactive wizard
-    if len(sys.argv) == 1:
-        args = parser.parse_args(["-i"])
-    else:
-        args = parser.parse_args()
+    # Wizard-First UX: with no arguments the interactive wizard starts
+    args = parser.parse_args(["-i"] if len(sys.argv) == 1 else None)
 
-    # Validate page range argument if provided via CLI
     if args.pages:
         try:
             parse_page_range(args.pages)
@@ -1616,89 +2066,96 @@ def main():
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
 
-    # Launch wizard if requested
-    if args.interactive:
-        args = run_interactive_wizard(args)
+    hardware_kind, hardware_label = detect_hardware()
+    print(f"RPG2MD v{__version__} | 🖥️  Hardware: {hardware_label}")
+
+    # Model screen: --download-models, or once on the first run
+    if args.download_models:
+        run_model_screen(show_status=True)
+        sys.exit(0)
+    if not FIRST_RUN_MARKER.exists():
+        if run_model_screen() == 4:
+            sys.exit(0)
+    else:
+        missing = missing_required_models()
+        if missing:
+            print(f"ℹ️  Not downloaded yet: {', '.join(missing)}. Each downloads when first needed (or run --download-models).")
 
     input_dir = BASE_DIR / "_input"
     output_dir = BASE_DIR / "_output"
-
     input_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    converter = None
+    interactive_tty = sys.stdin.isatty()
+    plan: Optional[List[Tuple[Path, str]]] = None
+    if args.interactive:
+        args, plan = run_interactive_wizard(args, input_dir, output_dir, hardware_kind)
+
+    converters: Dict[str, DocumentConverter] = {}
 
     while True:
-        if args.file:
-            target_file = input_dir / args.file if not Path(args.file).is_absolute() else Path(args.file)
-            if not target_file.exists():
-                print(f"Error: Specified file not found: {target_file}", file=sys.stderr)
+        if plan is None:
+            pdf_files = find_input_pdfs(input_dir, args.file)
+            if args.file and not pdf_files[0].exists():
+                print(f"Error: Specified file not found: {pdf_files[0]}", file=sys.stderr)
                 sys.exit(1)
-            pdf_files = [target_file]
-        else:
-            pdf_files = sorted(list(input_dir.glob("*.pdf")) + list(input_dir.glob("*.PDF")))
+            if not pdf_files:
+                print(f"No PDF files found in '{input_dir.name}/'. Place PDFs there and re-run.")
+                if not interactive_tty:
+                    sys.exit(0)
+                if not prompt_yn("No PDFs found in _input/. Check again?", default_yes=True):
+                    sys.exit(0)
+                continue
+            plan = plan_conversions(pdf_files, args)
 
-        if not pdf_files:
-            print(f"No PDF files found in '{input_dir.name}/'. Place PDFs there and re-run.")
-            if not sys.stdin.isatty():
-                sys.exit(0)
-            retry_scan = prompt_yn("No PDFs found in _input/. Check again?", default_yes=True)
-            if not retry_scan:
-                sys.exit(0)
-            continue
+        # Captions from your own AI server: check it responds and pick the model
+        if not args.no_images and args.vlm == "local" and not getattr(args, "_server_checked", False):
+            if not resolve_caption_server(args, interactive=interactive_tty):
+                sys.exit(1)
+            args._server_checked = True
 
-        range_display = args.pages if args.pages else "All Pages"
-        pipeline_label = get_pipeline_label(args.pipeline)
+        print_batch_header(args, input_dir, output_dir, len(plan))
 
-        print("=" * 60)
-        print(f"      RPG2MD v{__version__} - PDF to Markdown Batch Converter     ")
-        print("=" * 60)
-        print(f"📁 Input Directory  : {input_dir.name}/ ({len(pdf_files)} PDF{'s' if len(pdf_files) > 1 else ''} found)")
-        print(f"📁 Output Directory : {output_dir.name}/")
-        print(f"⚙️  Pipeline Engine  : {pipeline_label}")
-        print(f"📄 Page Range       : {range_display}")
-        print(f"🖼️  Image Scale      : {'None (Discarded)' if args.no_images else f'{args.scale}x'}")
-        print(f"🏷️  Naming Scheme    : {args.naming_scheme}")
-        print(f"🤖 Vision AI        : {args.vlm.upper()} ({args.vlm_words} words max alt-text)")
-        if args.pipeline == "modular":
-            print(f"🔍 OCR Engine       : {args.ocr.upper()} {'[Force Full Page]' if args.force_ocr else ''}")
-        print("=" * 60)
+        pipelines_used = []
+        for _pdf, pipeline in plan:
+            if pipeline not in pipelines_used:
+                pipelines_used.append(pipeline)
+        if "granite-v2-2b" in pipelines_used and hardware_kind == HW_CPU:
+            print("⚠️  Rough scan (Granite Docling v2 2B) on a computer with no GPU is very slow (it can take minutes per page).")
 
-        # Preflight check for selected built-in models
-        ensure_models_ready(args)
-
-        if converter is None:
-            converter = build_converter(args)
+        # Download any model this conversion needs that isn't on this computer yet
+        ensure_models_ready(pipelines_used, captions_builtin=not args.no_images and args.vlm == "smolvlm")
 
         success_count = 0
         total_start = time.time()
 
-        for pdf_path in pdf_files:
-            if convert_single_pdf(pdf_path, output_dir, converter, args):
+        for pdf_path, pipeline in plan:
+            if pipeline not in converters:
+                converters[pipeline] = build_converter(args, pipeline)
+            if convert_single_pdf(pdf_path, output_dir, converters[pipeline], args, pipeline):
                 success_count += 1
 
         total_elapsed = time.time() - total_start
         print("\n" + "=" * 60)
-        print(f"🎉 All done! Successfully converted {success_count}/{len(pdf_files)} document(s) in {total_elapsed:.1f}s.")
+        print(f"🎉 All done! Successfully converted {success_count}/{len(plan)} document(s) in {total_elapsed:.1f}s.")
         print("=" * 60)
 
         # Non-interactive / piped environments exit immediately
-        if not sys.stdin.isatty():
+        if not interactive_tty:
             break
 
         print()
-        run_another = prompt_yn("Do you wish to run another conversion?", default_yes=False)
-        if not run_another:
+        if not prompt_yn("Do you wish to run another conversion?", default_yes=False):
             break
 
-        use_same = prompt_yn("Use the same settings?", default_yes=True)
-        if not use_same:
-            # Re-run interactive wizard with fresh settings
+        plan = None
+        if not prompt_yn("Use the same settings?", default_yes=True):
+            # Re-run the wizard with fresh settings
             args = parser.parse_args(["-i"])
-            args = run_interactive_wizard(args)
-            converter = build_converter(args)
+            args, plan = run_interactive_wizard(args, input_dir, output_dir, hardware_kind)
+            converters = {}
         else:
-            # Reset specific file filter so subsequent runs re-scan _input/
+            # Reset the file filter so the next run re-scans _input/
             args.file = None
 
 

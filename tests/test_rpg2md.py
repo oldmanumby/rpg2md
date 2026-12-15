@@ -57,298 +57,362 @@ class TestRPG2MDHelpers(unittest.TestCase):
     def test_preset_save_and_load(self):
         temp_dir = Path(tempfile.mkdtemp())
         try:
-            class DummyArgs:
-                pipeline = "modular"
-                scale = 3.0
-                no_images = False
-                naming_scheme = "heading"
-                custom_prefix = "rpg"
-                vlm = "smolvlm"
-                vlm_url = "http://127.0.0.1:8888/v1"
-                vlm_model = "test-model"
-                vlm_words = 5
-                ocr = "apple"
-                ocr_scale = 3.0
-                force_ocr = False
-                table_mode = "accurate"
-                table_images = False
-                no_headings = False
-                device = "auto"
-                threads = 8
-
-            args = DummyArgs()
-            saved_file = rpg2md.save_preset(
-                name="test_preset",
-                args=args,
-                presets_dir=temp_dir,
-                description="Test preset description"
+            args = argparse.Namespace(
+                vlm="local", vlm_url="http://localhost:11434/v1", vlm_model="llava", vlm_words=5,
+                no_images=False, no_headings=False, scan_quality="rough",
             )
-
+            saved_file = rpg2md.save_preset(
+                name="test_preset", args=args, presets_dir=temp_dir, description="Test preset description"
+            )
             self.assertTrue(saved_file.exists())
             data = json.loads(saved_file.read_text(encoding="utf-8"))
             self.assertEqual(data["name"], "test_preset")
             self.assertEqual(data["description"], "Test preset description")
-            self.assertEqual(data["ocr"], "apple")
+            self.assertEqual(set(data) - {"name", "description"}, set(rpg2md.PRESET_KEYS))
+            for removed in ("pipeline", "ocr", "scale", "naming_scheme", "custom_prefix", "device", "threads"):
+                self.assertNotIn(removed, data)
 
-            # Test loading into a blank Namespace
-            target_ns = argparse.Namespace()
-            loaded_args = rpg2md.load_preset_file(saved_file, target_ns)
-            self.assertEqual(getattr(loaded_args, "ocr", None), "apple")
-            self.assertEqual(getattr(loaded_args, "naming_scheme", None), "heading")
-            self.assertEqual(getattr(loaded_args, "scale", None), 3.0)
+            loaded = rpg2md.load_preset_file(saved_file, argparse.Namespace())
+            self.assertEqual(loaded.vlm, "local")
+            self.assertEqual(loaded.vlm_url, "http://localhost:11434/v1")
+            self.assertEqual(loaded.scan_quality, "rough")
+            self.assertEqual(rpg2md.read_preset_description(saved_file), "Test preset description")
         finally:
             shutil.rmtree(temp_dir)
 
-    def test_cli_preset_preloading(self):
+    def test_old_preset_keys_ignored_with_note(self):
         temp_dir = Path(tempfile.mkdtemp())
         try:
-            preset_file = temp_dir / "custom_test.json"
+            preset_file = temp_dir / "old_style.json"
             preset_file.write_text(json.dumps({
-                "name": "custom_test",
+                "name": "old_style",
+                "pipeline": "granite",
                 "naming_scheme": "heading",
                 "scale": 2.5,
-                "pipeline": "granite",
-                "vlm": "none"
+                "ocr": "easyocr",
+                "vlm": "none",
+                "no_headings": "auto",
             }), encoding="utf-8")
+            with mock.patch("builtins.print") as fake_print:
+                ns = rpg2md.load_preset_file(preset_file, argparse.Namespace())
+            self.assertEqual(ns.vlm, "none")
+            self.assertEqual(ns.no_headings, "auto")
+            for removed in ("pipeline", "naming_scheme", "scale", "ocr"):
+                self.assertFalse(hasattr(ns, removed), msg=removed)
+            note = " ".join(str(c.args[0]) for c in fake_print.call_args_list)
+            self.assertIn("no longer uses", note)
+            self.assertIn("pipeline", note)
 
-            # Simulate main() CLI preloading into an empty Namespace
-            temp_ns = argparse.Namespace()
-            temp_ns = rpg2md.load_preset_file(preset_file, temp_ns)
-
-            self.assertEqual(getattr(temp_ns, "naming_scheme", None), "heading")
-            self.assertEqual(getattr(temp_ns, "scale", None), 2.5)
-            self.assertEqual(getattr(temp_ns, "pipeline", None), "granite")
-            self.assertEqual(getattr(temp_ns, "vlm", None), "none")
-
-            # Verify parser.set_defaults behaves as expected
-            parser = argparse.ArgumentParser()
-            parser.add_argument("--naming-scheme", default="sequential")
-            parser.add_argument("--scale", type=float, default=3.0)
-            parser.add_argument("--pipeline", default="modular")
-            parser.set_defaults(**vars(temp_ns))
-
-            parsed = parser.parse_args([])
-            self.assertEqual(parsed.naming_scheme, "heading")
-            self.assertEqual(parsed.scale, 2.5)
-            self.assertEqual(parsed.pipeline, "granite")
+            # Preset values become parser defaults; explicit flags still win
+            parser = rpg2md.build_parser()
+            parser.set_defaults(**vars(ns))
+            self.assertEqual(parser.parse_args([]).vlm, "none")
+            self.assertEqual(parser.parse_args(["--vlm", "smolvlm"]).vlm, "smolvlm")
         finally:
             shutil.rmtree(temp_dir)
 
+    def test_no_builtin_presets_required(self):
+        """RPG2MD 2.0 ships no built-in presets; the code must not need any."""
+        self.assertEqual(rpg2md.list_presets(Path(tempfile.mkdtemp())), [])
+        for name in ("default", "digital_rulebook", "vintage_scans", "vintage_scans_v2"):
+            self.assertFalse((rpg2md.BASE_DIR / "presets" / f"{name}.json").exists(), msg=name)
+
+    def test_parser_flags(self):
+        parser = rpg2md.build_parser()
+        args = parser.parse_args([])
+        self.assertEqual(args.pipeline, "auto")
+        self.assertEqual(args.scale, 3.0)
+        self.assertEqual(args.vlm, "smolvlm")
+        self.assertEqual(args.vlm_words, 5)
+        self.assertIsNone(args.vlm_url)
+        self.assertIsNone(args.vlm_model)
+        self.assertEqual(args.table_mode, "accurate")
+        self.assertEqual(args.device, "auto")
+        self.assertEqual(args.scan_quality, "standard")
+        for removed in ("--naming-scheme", "--custom-prefix", "--ocr", "--force-ocr", "--ocr-scale"):
+            with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+                parser.parse_args([removed, "x"])
+        for p in ("modular", "granite-v2", "granite-v2-2b"):
+            self.assertEqual(parser.parse_args(["--pipeline", p]).pipeline, p)
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+            parser.parse_args(["--pipeline", "granite"])
+
     def test_pipeline_labels(self):
-        self.assertEqual(rpg2md.get_pipeline_label("modular"), "Modular Pipeline")
-        self.assertEqual(rpg2md.get_pipeline_label("granite"), "IBM Granite Docling VLM (258M)")
-        self.assertEqual(rpg2md.get_pipeline_label("vlm"), "IBM Granite Docling VLM (258M)")
-        self.assertEqual(rpg2md.get_pipeline_label("granite-v2"), "IBM Granite Docling v2 VLM (500M)")
-        self.assertIn("granite-v2", rpg2md.VLM_PIPELINES)
-        self.assertNotIn("modular", rpg2md.VLM_PIPELINES)
+        self.assertEqual(rpg2md.get_pipeline_label("modular"), "Docling Layout & Tables")
+        self.assertEqual(rpg2md.get_pipeline_label("granite-v2"), "Granite Docling v2 (500M)")
+        self.assertEqual(rpg2md.get_pipeline_label("granite-v2-2b"), "Granite Docling v2 (2B)")
+        self.assertEqual(rpg2md.get_type_label("modular"), "Digital")
+        self.assertEqual(rpg2md.get_type_label("granite-v2"), "Scanned")
+        self.assertEqual(rpg2md.get_type_label("granite-v2-2b"), "Rough scan")
+        self.assertEqual(rpg2md.pipeline_for("digital"), "modular")
+        self.assertEqual(rpg2md.pipeline_for("scanned"), "granite-v2")
+        self.assertEqual(rpg2md.pipeline_for("scanned", "rough"), "granite-v2-2b")
+        self.assertEqual(rpg2md.pipeline_for("digital", "rough"), "modular")
+        self.assertEqual(set(rpg2md.VLM_PIPELINES), {"granite-v2", "granite-v2-2b"})
 
-    def test_vintage_scans_v2_preset(self):
-        preset_file = rpg2md.get_presets_dir() / "vintage_scans_v2.json"
-        self.assertTrue(preset_file.exists())
-        loaded = rpg2md.load_preset_file(preset_file, argparse.Namespace())
-        self.assertEqual(loaded.pipeline, "granite-v2")
-        self.assertEqual(loaded.naming_scheme, "heading")
-        # The original 258M preset must stay on the existing Granite pipeline
-        original = rpg2md.load_preset_file(rpg2md.get_presets_dir() / "vintage_scans.json", argparse.Namespace())
-        self.assertEqual(original.pipeline, "granite")
+    def test_models_needed(self):
+        names = lambda models: [m["key"] for m in models]
+        self.assertEqual(names(rpg2md.models_needed(["modular"], True)), ["layout", "smolvlm"])
+        self.assertEqual(names(rpg2md.models_needed(["granite-v2"], False)), ["granite-v2"])
+        self.assertEqual(names(rpg2md.models_needed(["modular", "granite-v2-2b"], True)), ["layout", "granite-v2-2b", "smolvlm"])
+        catalog = {m["key"]: m for m in rpg2md.get_model_catalog()}
+        self.assertEqual(catalog["granite-v2"]["downloads"][0][0], "ibm-granite/granite-docling-v2-500m")
+        self.assertEqual(catalog["granite-v2-2b"]["downloads"][0][0], "ibm-granite/granite-docling-v2-2b")
+        self.assertFalse(catalog["granite-v2-2b"]["required"])
+        with mock.patch.object(rpg2md, "is_mlx_available", return_value=False):
+            smol = {m["key"]: m for m in rpg2md.get_model_catalog()}["smolvlm"]
+        self.assertEqual(smol["downloads"][0][0], "HuggingFaceTB/SmolVLM-256M-Instruct")
 
-    def test_ensure_models_ready_granite_v2(self):
-        args = argparse.Namespace(pipeline="granite-v2", no_images=False, vlm="none", ocr="none")
-        with mock.patch.object(rpg2md, "prefetch_hf_model") as prefetch:
-            rpg2md.ensure_models_ready(args)
-        repos = [c.args[0] for c in prefetch.call_args_list]
-        self.assertEqual(repos, ["ibm-granite/granite-docling-v2-500m"])
+    def test_ensure_models_ready_downloads_only_missing(self):
+        with mock.patch.object(rpg2md, "is_model_installed", side_effect=lambda m: m["key"] == "layout"), \
+                mock.patch.object(rpg2md, "download_model") as dl:
+            rpg2md.ensure_models_ready(["modular", "granite-v2"], captions_builtin=True)
+        self.assertEqual([c.args[0]["key"] for c in dl.call_args_list], ["granite-v2", "smolvlm"])
 
-    def test_ensure_models_ready_granite_258m_prefers_mlx_weights(self):
-        args = argparse.Namespace(pipeline="granite", device="auto", no_images=False, vlm="none", ocr="none")
-        with mock.patch.object(rpg2md, "is_mlx_available", return_value=True), \
-                mock.patch.object(rpg2md, "prefetch_hf_model") as prefetch:
-            rpg2md.ensure_models_ready(args)
-        self.assertEqual([c.args[0] for c in prefetch.call_args_list], ["ibm-granite/granite-docling-258M-mlx"])
+    def test_model_screen_wording(self):
+        expected = (
+            "Before your first conversion, RPG2MD needs a few small AI models. They download once, are saved on this computer, and everything runs offline after that. Nothing about your PDFs is ever uploaded.\n"
+            "\n"
+            "Required\n"
+            "  • Docling Layout & Tables: approx. 150 MB\n"
+            "      For modern PDFs. Converts the headings, text, images, and tables on each page.\n"
+            "\n"
+            "  • Granite Docling v2 (500M): approx. 1.2 GB\n"
+            "      For older PDFs. Scans the books for headings, text, images, and tables on each page.\n"
+            "\n"
+            "  • SmolVLM (256M): approx. 550 MB\n"
+            "      For image captions. Writes a basic caption for each image.\n"
+            "\n"
+            "Optional\n"
+            "  • Granite Docling v2 (2B): up to 6 GB\n"
+            "      Slower but more accurate on rough, faded or crooked\n"
+            "      scans. Downloaded only if you choose \"Rough scan.\"\n"
+            "\n"
+            "  [1] Download required now (recommended)\n"
+            "  [2] Download required + optional now\n"
+            "  [3] Download each model when needed\n"
+            "  [4] Quit\n"
+        )
+        self.assertEqual(rpg2md.render_model_screen(), expected)
+        with mock.patch.object(rpg2md, "is_model_installed", side_effect=lambda m: m["key"] != "granite-v2-2b"):
+            status = rpg2md.render_model_screen(show_status=True)
+        self.assertIn("approx. 150 MB  [Installed]", status)
+        self.assertIn("up to 6 GB  [Not downloaded]", status)
 
-        with mock.patch.object(rpg2md, "is_mlx_available", return_value=False), \
-                mock.patch.object(rpg2md, "prefetch_hf_model") as prefetch:
-            rpg2md.ensure_models_ready(args)
-        self.assertEqual([c.args[0] for c in prefetch.call_args_list], ["ibm-granite/granite-docling-258M"])
+    def test_model_screen_choices(self):
+        temp_dir = Path(tempfile.mkdtemp())
+        try:
+            marker = temp_dir / ".first_run_done"
+            with mock.patch.object(rpg2md, "FIRST_RUN_MARKER", marker), \
+                    mock.patch.object(rpg2md, "download_model") as dl, \
+                    mock.patch("builtins.print"):
+                with mock.patch("builtins.input", return_value="4"):
+                    self.assertEqual(rpg2md.run_model_screen(), 4)
+                self.assertFalse(marker.exists())
+                with mock.patch("builtins.input", return_value=""):
+                    self.assertEqual(rpg2md.run_model_screen(), 1)
+                self.assertEqual([c.args[0]["key"] for c in dl.call_args_list], ["layout", "granite-v2", "smolvlm"])
+                self.assertTrue(marker.exists())
+                dl.reset_mock()
+                with mock.patch("builtins.input", return_value="2"):
+                    rpg2md.run_model_screen()
+                self.assertIn("granite-v2-2b", [c.args[0]["key"] for c in dl.call_args_list])
+                dl.reset_mock()
+                with mock.patch("builtins.input", side_effect=EOFError):
+                    self.assertEqual(rpg2md.run_model_screen(), 3)
+                dl.assert_not_called()
+        finally:
+            shutil.rmtree(temp_dir)
+
+    def test_hf_file_cache_check(self):
+        temp_dir = Path(tempfile.mkdtemp())
+        try:
+            snap = temp_dir / "models--org--repo" / "snapshots" / "abc"
+            snap.mkdir(parents=True)
+            with mock.patch.object(rpg2md, "_hf_cache_dir", return_value=temp_dir):
+                # An empty snapshot (metadata only) does not count as downloaded
+                self.assertFalse(rpg2md.is_hf_file_cached("org/repo", "model.safetensors"))
+                (snap / "model.safetensors").write_bytes(b"x")
+                self.assertTrue(rpg2md.is_hf_file_cached("org/repo", "model.safetensors"))
+        finally:
+            shutil.rmtree(temp_dir)
 
     def test_build_converter_granite_v2_engine(self):
         from docling.datamodel.base_models import InputFormat
-        args = argparse.Namespace(pipeline="granite-v2", device="auto", threads=4, no_images=False, scale=2.0)
+        args = argparse.Namespace(device="auto", threads=4, no_images=False, scale=3.0, vlm="smolvlm", vlm_words=5)
 
-        def vlm_options_for(mlx_available):
+        def pipeline_options_for(pipeline, mlx_available):
             with mock.patch.object(rpg2md, "is_mlx_available", return_value=mlx_available):
-                converter = rpg2md.build_converter(args)
-            return converter.format_to_options[InputFormat.PDF].pipeline_options.vlm_options
+                converter = rpg2md.build_converter(args, pipeline)
+            return converter.format_to_options[InputFormat.PDF].pipeline_options
 
-        mlx_opts = vlm_options_for(True)
-        self.assertEqual(mlx_opts.engine_options.engine_type.value, "mlx")
-        self.assertEqual(mlx_opts.model_spec.default_repo_id, "ibm-granite/granite-docling-v2-500m")
+        mlx_opts = pipeline_options_for("granite-v2", True)
+        self.assertEqual(mlx_opts.vlm_options.engine_options.engine_type.value, "mlx")
+        self.assertEqual(mlx_opts.vlm_options.model_spec.default_repo_id, "ibm-granite/granite-docling-v2-500m")
+        # Built-in captions also run on the Granite pipelines
+        self.assertTrue(mlx_opts.do_picture_description)
+        self.assertIn("5 words", mlx_opts.picture_description_options.prompt)
+        self.assertEqual(mlx_opts.images_scale, 3.0)
 
-        # Falls back to Transformers when MLX is unavailable
-        fallback_opts = vlm_options_for(False)
-        self.assertEqual(fallback_opts.engine_options.engine_type.value, "transformers")
+        two_b = pipeline_options_for("granite-v2-2b", False)
+        self.assertEqual(two_b.vlm_options.model_spec.default_repo_id, "ibm-granite/granite-docling-v2-2b")
+        self.assertEqual(two_b.vlm_options.engine_options.engine_type.value, "transformers")
 
         # Explicit CPU never selects MLX
         args.device = "cpu"
-        with mock.patch.object(rpg2md, "is_mlx_available", return_value=True):
-            cpu_opts = rpg2md.build_converter(args).format_to_options[InputFormat.PDF].pipeline_options.vlm_options
-        self.assertEqual(cpu_opts.engine_options.engine_type.value, "transformers")
+        self.assertEqual(pipeline_options_for("granite-v2", True).vlm_options.engine_options.engine_type.value, "transformers")
 
-    def test_build_converter_force_ocr_mode(self):
+        args.vlm = "none"
+        self.assertFalse(pipeline_options_for("granite-v2", False).do_picture_description)
+
+    def test_build_converter_modular(self):
         from docling.datamodel.base_models import InputFormat
-        from docling.datamodel.pipeline_options import OcrMode
+        from docling.datamodel.pipeline_options import TableFormerMode
         args = argparse.Namespace(
-            pipeline="modular", device="cpu", threads=4, no_images=True, scale=1.0, vlm="none",
-            vlm_words=5, ocr="docling", ocr_scale=2.0, force_ocr=True, table_mode="fast",
-            table_images=False, no_headings=False,
+            device="cpu", threads=4, no_images=False, scale=3.0, vlm="smolvlm",
+            vlm_words=5, table_mode="accurate", table_images=False,
         )
-        opts = rpg2md.build_converter(args).format_to_options[InputFormat.PDF].pipeline_options
-        self.assertEqual(opts.ocr_options.mode, OcrMode.FULL_PAGE)
-        args.force_ocr = False
-        opts = rpg2md.build_converter(args).format_to_options[InputFormat.PDF].pipeline_options
-        self.assertEqual(opts.ocr_options.mode, OcrMode.DEFAULT)
+        opts = rpg2md.build_converter(args, "modular").format_to_options[InputFormat.PDF].pipeline_options
+        self.assertFalse(opts.do_ocr)
+        self.assertTrue(opts.do_picture_description)
+        self.assertEqual(opts.table_structure_options.mode, TableFormerMode.ACCURATE)
+        self.assertTrue(opts.heading_hierarchy_options.enabled)
+        args.no_images = True
+        opts = rpg2md.build_converter(args, "modular").format_to_options[InputFormat.PDF].pipeline_options
+        self.assertFalse(opts.do_picture_description)
 
-    def test_postprocess_assets_and_links(self):
+    def _run_postprocess(self, md_content, raw_files, vlm_mode="none"):
         temp_dir = Path(tempfile.mkdtemp())
-        try:
-            doc_dir = temp_dir / "TestBook"
-            doc_dir.mkdir(parents=True, exist_ok=True)
-            target_assets = doc_dir / "_assets"
-            raw_assets = temp_dir / "_raw_assets"
-            raw_assets.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(shutil.rmtree, temp_dir)
+        doc_dir = temp_dir / "TestBook"
+        doc_dir.mkdir(parents=True)
+        target_assets = doc_dir / "_assets"
+        raw_assets = temp_dir / "_raw_assets"
+        raw_assets.mkdir(parents=True)
+        for name in raw_files:
+            (raw_assets / name).write_bytes(name.encode())
+        md_path = doc_dir / "TestBook.md"
+        md_path.write_text(md_content, encoding="utf-8")
+        count = rpg2md.postprocess_assets_and_links(
+            md_path=md_path, raw_assets_dir=raw_assets, target_assets_dir=target_assets,
+            vlm_mode=vlm_mode, vlm_url=None, vlm_model=None, vlm_words=5,
+        )
+        return count, md_path.read_text(encoding="utf-8"), target_assets
 
-            # Create dummy images
-            (raw_assets / "raw_img_1.png").write_bytes(b"dummy1")
-            (raw_assets / "raw_img_2.png").write_bytes(b"dummy2")
+    def test_postprocess_global_running_number(self):
+        md = """![Cover art](raw_img_0.png)
 
-            # Create markdown with headings and references
-            md_path = doc_dir / "TestBook.md"
-            md_content = """# Combat Rules
+# Combat Rules
 Here is an image:
 ![Combat map](raw_img_1.png)
+![Second map](raw_img_2.png)
 
-## Monster Lore
-Here is another image:
-![Dragon portrait](raw_img_2.png)
+## Ancient Red Dragon
+![Dragon portrait](raw_img_3.png)
 """
-            md_path.write_text(md_content, encoding="utf-8")
+        count, updated, assets = self._run_postprocess(md, ["raw_img_0.png", "raw_img_1.png", "raw_img_2.png", "raw_img_3.png"])
+        self.assertEqual(count, 4)
+        self.assertEqual(sorted(p.name for p in assets.iterdir()), [
+            "001_img.png", "002_combat_rules.png", "003_combat_rules.png", "004_ancient_red_dragon.png",
+        ])
+        self.assertIn("![Cover art](_assets/001_img.png)", updated)
+        self.assertIn("![Combat map](_assets/002_combat_rules.png)", updated)
+        self.assertIn("![Dragon portrait](_assets/004_ancient_red_dragon.png)", updated)
 
-            # Run post-processing with heading-based naming
-            count = rpg2md.postprocess_assets_and_links(
-                md_path=md_path,
-                raw_assets_dir=raw_assets,
-                target_assets_dir=target_assets,
-                naming_scheme="heading",
-                custom_prefix="img",
-                vlm_mode="none",
-                vlm_url="http://127.0.0.1:8888/v1",
-                vlm_model="test",
-                vlm_words=5
-            )
+    def test_image_number_width(self):
+        self.assertEqual(rpg2md.image_number_width(1), 3)
+        self.assertEqual(rpg2md.image_number_width(999), 3)
+        self.assertEqual(rpg2md.image_number_width(1000), 4)
+        self.assertEqual(rpg2md.image_number_width(12345), 5)
 
-            self.assertEqual(count, 2)
-            self.assertTrue((target_assets / "combat_rules_001.png").exists())
-            self.assertTrue((target_assets / "monster_lore_001.png").exists())
-
-            # Verify markdown links were rewritten
-            updated_md = md_path.read_text(encoding="utf-8")
-            self.assertIn("![Combat map](_assets/combat_rules_001.png)", updated_md)
-            self.assertIn("![Dragon portrait](_assets/monster_lore_001.png)", updated_md)
-        finally:
-            shutil.rmtree(temp_dir)
+    def test_postprocess_wide_numbers_sort(self):
+        raw = [f"raw_{i:05d}.png" for i in range(1000)]
+        md = "# Maps\n" + "\n".join(f"![m]({n})" for n in raw) + "\n"
+        count, updated, assets = self._run_postprocess(md, raw)
+        names = sorted(p.name for p in assets.iterdir())
+        self.assertEqual(count, 1000)
+        self.assertEqual(names[0], "0001_maps.png")
+        self.assertEqual(names[-1], "1000_maps.png")
 
     def test_postprocess_no_substring_false_match(self):
         """A link to 'img_1.png' must not match asset 'raw_img_10.png'."""
-        temp_dir = Path(tempfile.mkdtemp())
-        try:
-            doc_dir = temp_dir / "TestBook"
-            doc_dir.mkdir(parents=True)
-            target_assets = doc_dir / "_assets"
-            raw_assets = temp_dir / "_raw_assets"
-            raw_assets.mkdir(parents=True)
-
-            (raw_assets / "raw_img_1.png").write_bytes(b"a")
-            (raw_assets / "raw_img_10.png").write_bytes(b"b")
-
-            md_path = doc_dir / "TestBook.md"
-            md_path.write_text(
-                "# Chapter\n![One](img_1.png)\n![Ten](raw_img_10.png)\n",
-                encoding="utf-8",
-            )
-
-            count = rpg2md.postprocess_assets_and_links(
-                md_path=md_path,
-                raw_assets_dir=raw_assets,
-                target_assets_dir=target_assets,
-                naming_scheme="sequential",
-                custom_prefix="img",
-                vlm_mode="none",
-                vlm_url="http://127.0.0.1:8888/v1",
-                vlm_model="test",
-                vlm_words=5,
-            )
-
-            self.assertEqual(count, 2)
-            updated_md = md_path.read_text(encoding="utf-8")
-            # 'img_1.png' matched nothing, so it keeps its original reference;
-            # only the exact-basename match is rewritten.
-            self.assertIn("![Ten](_assets/", updated_md)
-            self.assertIn("![One](img_1.png)", updated_md)
-        finally:
-            shutil.rmtree(temp_dir)
+        count, updated, _ = self._run_postprocess("# Chapter\n![One](img_1.png)\n![Ten](raw_img_10.png)\n", ["raw_img_1.png", "raw_img_10.png"])
+        self.assertEqual(count, 2)
+        self.assertIn("![Ten](_assets/001_chapter.png)", updated)
+        self.assertIn("![One](img_1.png)", updated)
 
     def test_postprocess_preserves_existing_captions(self):
-        """Non-local VLM modes must keep existing alt-text instead of clobbering it."""
-        temp_dir = Path(tempfile.mkdtemp())
-        try:
-            doc_dir = temp_dir / "TestBook"
-            doc_dir.mkdir(parents=True)
-            target_assets = doc_dir / "_assets"
-            raw_assets = temp_dir / "_raw_assets"
-            raw_assets.mkdir(parents=True)
+        """Built-in captions already in the Markdown are kept; empty ones get generic text."""
+        count, updated, _ = self._run_postprocess("# Chapter\n![SmolVLM caption here](pic.png)\n![](pic2.png)\n", ["pic.png", "pic2.png"])
+        self.assertIn("![SmolVLM caption here](_assets/001_chapter.png)", updated)
+        self.assertIn("![RPG Illustration](_assets/002_chapter.png)", updated)
 
-            (raw_assets / "pic.png").write_bytes(b"x")
+    def test_server_models_and_pick(self):
+        class FakeResp:
+            def __init__(self, body):
+                self.body = body
+            def read(self):
+                return self.body
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
 
-            md_path = doc_dir / "TestBook.md"
-            md_path.write_text(
-                "# Chapter\n![SmolVLM caption here](pic.png)\n![](pic2_missing.png)\n",
-                encoding="utf-8",
-            )
+        body = json.dumps({"object": "list", "data": [{"id": "qwen-vl"}, {"id": "llava"}]}).encode()
+        with mock.patch("urllib.request.urlopen", return_value=FakeResp(body)) as op:
+            models = rpg2md.list_server_models("http://localhost:11434/v1/")
+        self.assertEqual(models, ["qwen-vl", "llava"])
+        self.assertEqual(op.call_args.args[0].full_url, "http://localhost:11434/v1/models")
+        self.assertEqual(rpg2md.pick_server_model(["only-one"], interactive=False), "only-one")
+        self.assertIsNone(rpg2md.pick_server_model(["a", "b"], interactive=False))
+        with mock.patch("builtins.input", return_value="2"), mock.patch("builtins.print"):
+            self.assertEqual(rpg2md.pick_server_model(["a", "b"], interactive=True), "b")
 
-            rpg2md.postprocess_assets_and_links(
-                md_path=md_path,
-                raw_assets_dir=raw_assets,
-                target_assets_dir=target_assets,
-                naming_scheme="sequential",
-                custom_prefix="img",
-                vlm_mode="none",
-                vlm_url="http://127.0.0.1:8888/v1",
-                vlm_model="test",
-                vlm_words=5,
-            )
+    def test_resolve_caption_server(self):
+        args = argparse.Namespace(vlm_url=None, vlm_model=None)
+        with mock.patch("builtins.print"):
+            self.assertFalse(rpg2md.resolve_caption_server(args, interactive=False))
+            args.vlm_url = "http://localhost:8000/v1"
+            with mock.patch.object(rpg2md, "list_server_models", return_value=["gemma-vision"]):
+                self.assertTrue(rpg2md.resolve_caption_server(args, interactive=False))
+            self.assertEqual(args.vlm_model, "gemma-vision")
+            args.vlm_model = None
+            with mock.patch.object(rpg2md, "list_server_models", side_effect=OSError("refused")):
+                self.assertFalse(rpg2md.resolve_caption_server(args, interactive=False))
 
-            updated_md = md_path.read_text(encoding="utf-8")
-            self.assertIn("![SmolVLM caption here](_assets/img_001.png)", updated_md)
-        finally:
-            shutil.rmtree(temp_dir)
+    def test_clean_caption(self):
+        self.assertEqual(rpg2md.clean_caption("This is a map or art of a forest.", 5), "A forest")
+        self.assertEqual(rpg2md.clean_caption("The image shows an ancient red dragon breathing fire", 5), "An ancient red dragon breathing")
+        self.assertEqual(rpg2md.clean_caption("1. Two boxes on a grid.", 5), "Two boxes on a grid")
+        self.assertEqual(rpg2md.clean_caption("", 5), "")
+        self.assertEqual(rpg2md.clean_caption("Green triangles<end_of_utterance>", 5), "Green triangles")
 
-    def test_heading_hierarchy_stage_enabled_in_pipeline(self):
-        """The modular pipeline is built with the heading-hierarchy stage enabled; it is switched per document."""
-        from docling.datamodel.base_models import InputFormat
+    def test_picture_description_sources(self):
+        class Desc:
+            text = "A red dragon"
+        class Meta:
+            description = Desc()
+        class Item:
+            meta = Meta()
+            annotations = []
+        self.assertEqual(rpg2md.picture_description(Item()), "A red dragon")
+        class Ann:
+            kind = "description"
+            text = "Old style caption"
+        class LegacyItem:
+            meta = None
+            annotations = [Ann()]
+        self.assertEqual(rpg2md.picture_description(LegacyItem()), "Old style caption")
 
-        base = dict(
-            pipeline="modular", device="cpu", threads=4, no_images=True, scale=1.0, vlm="none",
-            vlm_words=5, ocr="none", ocr_scale=2.0, force_ocr=False, table_mode="fast",
-            table_images=False,
-        )
-        args = argparse.Namespace(**base)
-        opts = rpg2md.build_converter(args).format_to_options[InputFormat.PDF].pipeline_options
-        self.assertTrue(opts.heading_hierarchy_options.enabled)
-
-        # Built-in presets use bookmark auto-detection
-        for preset in sorted((rpg2md.BASE_DIR / "presets").glob("*.json")):
-            data = json.loads(preset.read_text(encoding="utf-8"))
-            self.assertEqual(data.get("no_headings"), "auto", msg=f"{preset.name} should use no_headings=auto")
+    def test_vlm_heading_fallback_keeps_granite_levels(self):
+        doc = rpg2md.DoclingDocument(name="t")
+        doc.add_heading("Introduction", level=1)
+        doc.add_heading("Combat", level=2)
+        rpg2md.set_heading_mode(rpg2md.HEADING_MODE_FALLBACK)
+        rpg2md.apply_vlm_heading_levels(doc, rpg2md.HEADING_MODE_FALLBACK, Path("missing.pdf"))
+        self.assertEqual(rpg2md._heading_report.get("method"), "vlm")
+        _, notes = rpg2md.describe_heading_result(doc, rpg2md.HEADING_MODE_FALLBACK)
+        self.assertTrue(any("Granite Docling" in n for n in notes))
 
     def test_headings_setting_normalization(self):
         """Preset no_headings accepts "auto" plus the old boolean true/false values."""
@@ -637,6 +701,92 @@ Here is another image:
         self.assertEqual(true_heads, ["# Book Title", "# Level 1", "## Level 2", "### Level 3",
                                       "#### Level 4", "##### Level 5", "###### Level 6"])
 
+
+def _build_pdf(pages):
+    """Build a tiny PDF. pages: list of dicts with optional 'image' (True = page-sized image) and
+    'text' (render mode int, or None for no text). Returns bytes."""
+    objects = []
+
+    def add(body: bytes) -> int:
+        objects.append(body)
+        return len(objects)
+
+    font = add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    img_data = bytes([200, 180, 150]) * (4 * 4)
+    image = add(b"<< /Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length "
+                + str(len(img_data)).encode() + b" >>\nstream\n" + img_data + b"\nendstream")
+    page_ids = []
+    pages_placeholder = add(b"")  # filled below
+    for p in pages:
+        ops = b""
+        if p.get("image"):
+            ops += b"q 612 0 0 792 0 0 cm /Im1 Do Q\n"
+        if p.get("text") is not None:
+            ops += b"BT /F1 24 Tf " + str(p["text"]).encode() + b" Tr 72 700 Td (Chapter One: Combat Rules) Tj ET\n"
+        content = add(b"<< /Length " + str(len(ops)).encode() + b" >>\nstream\n" + ops + b"endstream")
+        page_ids.append(add(
+            b"<< /Type /Page /Parent " + str(pages_placeholder).encode() + b" 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 " + str(font).encode() + b" 0 R >> /XObject << /Im1 " + str(image).encode()
+            + b" 0 R >> >> /Contents " + str(content).encode() + b" 0 R >>"
+        ))
+    kids = b" ".join(str(i).encode() + b" 0 R" for i in page_ids)
+    objects[pages_placeholder - 1] = b"<< /Type /Pages /Kids [" + kids + b"] /Count " + str(len(page_ids)).encode() + b" >>"
+    catalog = add(b"<< /Type /Catalog /Pages " + str(pages_placeholder).encode() + b" 0 R >>")
+
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += str(i).encode() + b" 0 obj\n" + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 " + str(len(objects) + 1).encode() + b"\n0000000000 65535 f \n"
+    for off in offsets:
+        out += f"{off:010d} 00000 n \n".encode()
+    out += b"trailer\n<< /Size " + str(len(objects) + 1).encode() + b" /Root " + str(catalog).encode() + b" 0 R >>\nstartxref\n" + str(xref).encode() + b"\n%%EOF\n"
+    return bytes(out)
+
+
+class TestPdfTypeDetection(unittest.TestCase):
+
+    def _detect(self, pages):
+        temp_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, temp_dir)
+        pdf = temp_dir / "t.pdf"
+        pdf.write_bytes(_build_pdf(pages))
+        return rpg2md.detect_pdf_type(pdf)
+
+    def test_classify_page_objects(self):
+        area = 612 * 792
+        self.assertEqual(rpg2md.classify_page_objects(area, [], []), "blank")
+        self.assertEqual(rpg2md.classify_page_objects(area, [area], []), "scan")
+        self.assertEqual(rpg2md.classify_page_objects(area, [area], [3, 3]), "scan")
+        self.assertEqual(rpg2md.classify_page_objects(area, [area], [3, 0]), "digital")
+        self.assertEqual(rpg2md.classify_page_objects(area, [area * 0.3], []), "digital")
+        self.assertEqual(rpg2md.classify_page_objects(area, [], [0]), "digital")
+
+    def test_classify_pdf_pages(self):
+        self.assertEqual(rpg2md.classify_pdf_pages(["scan", "scan", "digital"]), "scanned")
+        self.assertEqual(rpg2md.classify_pdf_pages(["digital", "digital", "scan"]), "digital")
+        self.assertEqual(rpg2md.classify_pdf_pages(["blank", "scan"]), "scanned")
+        self.assertEqual(rpg2md.classify_pdf_pages(["blank"]), "digital")
+        self.assertEqual(rpg2md.classify_pdf_pages([]), "digital")
+
+    def test_detect_digital_text(self):
+        self.assertEqual(self._detect([{"text": 0}, {"text": 0}]), "digital")
+
+    def test_detect_digital_text_over_background_art(self):
+        """Visible text over a page-sized background image is still a digital PDF."""
+        self.assertEqual(self._detect([{"image": True, "text": 0}] * 2), "digital")
+
+    def test_detect_image_only_scan(self):
+        self.assertEqual(self._detect([{"image": True}] * 3), "scanned")
+
+    def test_detect_ocr_text_layer_scan(self):
+        """An invisible OCR text layer (render mode 3) over the page image counts as scanned."""
+        self.assertEqual(self._detect([{"image": True, "text": 3}] * 3), "scanned")
+
+    def test_detect_unreadable_defaults_to_digital(self):
+        self.assertEqual(rpg2md.detect_pdf_type(Path("/nonexistent/file.pdf")), "digital")
 
 
 if __name__ == "__main__":

@@ -34,3 +34,7 @@ _output/*
 
 # Custom
 .notes/
+
+# RPG2MD state & your own presets
+.first_run_done
+presets/*.json
