@@ -5,6 +5,11 @@ All notable changes to the RPG2MD project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **No Images** (`--no-images` / Keep images? No) no longer leaves `<!-- image -->` placeholders in the Markdown. Omitted pictures are dropped entirely, and surrounding headings, paragraphs, lists, tables and code keep normal spacing.
+
 ## [2.0.0] - 2026-12-14
 
 A big simplification for end users: RPG2MD now works out which model each PDF needs, asks far fewer questions, and names every image the same way.
