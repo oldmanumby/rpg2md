@@ -708,6 +708,126 @@ Here is an image:
                                       "#### Level 4", "##### Level 5", "###### Level 6"])
 
 
+class TestNoImagesMarkdown(unittest.TestCase):
+    """--no-images / Keep images? No must omit pictures without leaving placeholders or extra blanks."""
+
+    def _save(self, doc, image_mode, true_levels=False):
+        temp_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, temp_dir)
+        md_path = temp_dir / "out.md"
+        rpg2md.save_markdown(
+            doc=doc,
+            filename=md_path,
+            artifacts_dir=temp_dir / "assets",
+            image_mode=image_mode,
+            true_levels=true_levels,
+        )
+        return md_path.read_text(encoding="utf-8")
+
+    def _doc_with_pictures(self):
+        from docling_core.types.doc.document import DoclingDocument
+        from docling_core.types.doc import DocItemLabel
+
+        doc = DoclingDocument(name="no-images")
+        doc.add_heading(text="Combat", level=1)
+        doc.add_text(label=DocItemLabel.TEXT, text="Roll initiative.")
+        doc.add_picture()
+        doc.add_text(label=DocItemLabel.TEXT, text="Then attack.")
+        doc.add_picture()
+        doc.add_picture()
+        doc.add_heading(text="Loot", level=1)
+        doc.add_picture()
+        doc.add_text(label=DocItemLabel.TEXT, text="Take the gold.")
+        return doc
+
+    def test_no_images_omits_placeholders(self):
+        from docling_core.types.doc import ImageRefMode
+
+        md = self._save(self._doc_with_pictures(), ImageRefMode.PLACEHOLDER)
+        self.assertNotIn("<!-- image -->", md)
+        self.assertNotIn("![", md)
+
+    def test_no_images_keeps_normal_spacing_around_removed_pictures(self):
+        from docling_core.types.doc import ImageRefMode
+
+        md = self._save(self._doc_with_pictures(), ImageRefMode.PLACEHOLDER)
+        self.assertEqual(
+            md,
+            "## Combat\n\nRoll initiative.\n\nThen attack.\n\n## Loot\n\nTake the gold.",
+        )
+        self.assertNotIn("\n\n\n", md)
+
+    def test_no_images_pictures_at_start_and_end(self):
+        from docling_core.types.doc.document import DoclingDocument
+        from docling_core.types.doc import DocItemLabel, ImageRefMode
+
+        doc = DoclingDocument(name="edges")
+        doc.add_picture()
+        doc.add_text(label=DocItemLabel.TEXT, text="Body text.")
+        doc.add_picture()
+        md = self._save(doc, ImageRefMode.PLACEHOLDER)
+        self.assertEqual(md, "Body text.")
+        self.assertNotIn("<!-- image -->", md)
+
+    def test_no_images_preserves_lists_tables_and_code(self):
+        from docling_core.types.doc.document import DoclingDocument
+        from docling_core.types.doc import DocItemLabel, ImageRefMode, TableCell, TableData
+
+        doc = DoclingDocument(name="blocks")
+        group = doc.add_list_group()
+        doc.add_list_item(text="Sword", parent=group)
+        doc.add_picture()
+        doc.add_list_item(text="Shield", parent=group)
+        cells = [
+            TableCell(text="A", start_row_offset_idx=0, end_row_offset_idx=1,
+                      start_col_offset_idx=0, end_col_offset_idx=1, column_header=True),
+            TableCell(text="B", start_row_offset_idx=0, end_row_offset_idx=1,
+                      start_col_offset_idx=1, end_col_offset_idx=2, column_header=True),
+            TableCell(text="1", start_row_offset_idx=1, end_row_offset_idx=2,
+                      start_col_offset_idx=0, end_col_offset_idx=1),
+            TableCell(text="2", start_row_offset_idx=1, end_row_offset_idx=2,
+                      start_col_offset_idx=1, end_col_offset_idx=2),
+        ]
+        doc.add_picture()
+        doc.add_table(data=TableData(num_rows=2, num_cols=2, table_cells=cells))
+        doc.add_picture()
+        doc.add_code(text="print('hi')")
+        doc.add_picture()
+        doc.add_text(label=DocItemLabel.TEXT, text="After code.")
+        md = self._save(doc, ImageRefMode.PLACEHOLDER)
+        self.assertNotIn("<!-- image -->", md)
+        self.assertNotIn("\n\n\n", md)
+        self.assertEqual(
+            md,
+            "- Sword\n- Shield\n\n|   A |   B |\n|-----|-----|\n|   1 |   2 |\n\n```\nprint('hi')\n```\n\nAfter code.",
+        )
+
+    def test_no_images_true_heading_levels_also_omit_placeholders(self):
+        from docling_core.types.doc import ImageRefMode
+
+        md = self._save(self._doc_with_pictures(), ImageRefMode.PLACEHOLDER, true_levels=True)
+        self.assertNotIn("<!-- image -->", md)
+        self.assertEqual(
+            md,
+            "# Combat\n\nRoll initiative.\n\nThen attack.\n\n# Loot\n\nTake the gold.",
+        )
+
+    def test_keeping_images_still_writes_markdown_images(self):
+        from PIL import Image
+        from docling_core.types.doc.document import DoclingDocument
+        from docling_core.types.doc import DocItemLabel, ImageRef, ImageRefMode
+
+        doc = DoclingDocument(name="keep-images")
+        doc.add_text(label=DocItemLabel.TEXT, text="Before.")
+        doc.add_picture(image=ImageRef.from_pil(Image.new("RGB", (8, 8), (200, 40, 40)), dpi=72))
+        doc.add_text(label=DocItemLabel.TEXT, text="After.")
+        md = self._save(doc, ImageRefMode.REFERENCED)
+        self.assertIn("Before.", md)
+        self.assertIn("After.", md)
+        self.assertRegex(md, r"!\[Image\]\([^)]+\.png\)")
+        self.assertNotIn("<!-- image -->", md)
+
+
 def _build_pdf(pages):
     """Build a tiny PDF. pages: list of dicts with optional 'image' (True = page-sized image) and
     'text' (render mode int, or None for no text). Returns bytes."""

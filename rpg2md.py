@@ -2171,6 +2171,11 @@ def save_markdown(
     image captions go into the alt-text (CaptionAltPictureSerializer), and with true_levels the
     headings are written at Docling's true level (TrueLevelMarkdownTextSerializer) instead of
     Docling's flat default.
+
+    ImageRefMode.PLACEHOLDER is used when images are not kept (--no-images). Docling's default
+    placeholder is the HTML comment "<!-- image -->"; RPG2MD writes an empty placeholder instead
+    so omitted pictures leave no marker. Docling skips empty picture blocks, which keeps the
+    normal blank-line spacing around headings, paragraphs, lists, tables and code.
     """
     filename = Path(filename)
     artifacts_dir, reference_path = doc._get_output_paths(filename, artifacts_dir)
@@ -2182,11 +2187,17 @@ def save_markdown(
 
     picture_serializer = CaptionAltPictureSerializer()
     picture_serializer.max_words = caption_words
+    # No Images: omit pictures entirely instead of writing Docling's "<!-- image -->" placeholder.
+    image_placeholder = "" if image_mode == ImageRefMode.PLACEHOLDER else "<!-- image -->"
     serializer = MarkdownDocSerializer(
         doc=new_doc,
         text_serializer=TrueLevelMarkdownTextSerializer() if true_levels else MarkdownTextSerializer(),
         picture_serializer=picture_serializer,
-        params=MarkdownParams(image_mode=image_mode, blocked_meta_names=set(_BLOCKED_PICTURE_META)),
+        params=MarkdownParams(
+            image_mode=image_mode,
+            image_placeholder=image_placeholder,
+            blocked_meta_names=set(_BLOCKED_PICTURE_META),
+        ),
     )
     filename.write_text(serializer.serialize().text, encoding="utf-8")
 
