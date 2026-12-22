@@ -1379,6 +1379,267 @@ class TestDigitalFontStyleOverlay(unittest.TestCase):
         self.assertNotIn("<!-- image -->", md)
 
 
+def _convert_args():
+    return argparse.Namespace(
+        overwrite=True, pages=None, no_headings=True, no_images=True,
+        vlm="none", vlm_url=None, vlm_model=None, vlm_words=5,
+    )
+
+
+def _granite_prov(page_no, bbox, origin="TOPLEFT"):
+    from docling_core.types.doc import ProvenanceItem
+    from docling_core.types.doc.base import BoundingBox, CoordOrigin
+
+    coord = CoordOrigin.TOPLEFT if origin == "TOPLEFT" else CoordOrigin.BOTTOMLEFT
+    return ProvenanceItem(
+        page_no=page_no,
+        bbox=BoundingBox(l=bbox[0], t=bbox[1], r=bbox[2], b=bbox[3], coord_origin=coord),
+        charspan=(0, 0),
+    )
+
+
+class TestFontStyleAllPipelines(unittest.TestCase):
+    """Bold/italic recovery on every pipeline when the PDF still has digital font metadata."""
+
+    PAGE_W = 612
+    PAGE_H = 792
+
+    def _pdf(self, pages, name="styled.pdf"):
+        temp_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, temp_dir)
+        path = temp_dir / name
+        path.write_bytes(_build_styled_pdf(pages))
+        return path
+
+    def _scan_pdf(self, pages, name="scan.pdf"):
+        temp_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, temp_dir)
+        path = temp_dir / name
+        path.write_bytes(_build_pdf(pages))
+        return path
+
+    def _line_box_bottomleft(self, line_index, text, x=72):
+        y = 720 - line_index * 18
+        width = max(8, len(text) * 7)
+        return (x, y - 4, x + width, y + 12)
+
+    def _to_topleft(self, box):
+        l, b, r, t = box
+        return (l, self.PAGE_H - t, r, self.PAGE_H - b)
+
+    def _doc_with_text(self, text, prov=None, formatting=None, name="granite"):
+        from docling_core.types.doc import DocItemLabel
+        from docling_core.types.doc.base import Size
+        from docling_core.types.doc.document import DoclingDocument
+
+        doc = DoclingDocument(name=name)
+        doc.add_page(page_no=1, size=Size(width=self.PAGE_W, height=self.PAGE_H))
+        doc.add_text(label=DocItemLabel.TEXT, text=text, prov=prov, formatting=formatting)
+        return doc
+
+    def _convert_mocked(self, pdf, pipeline, doc):
+        class Result:
+            document = doc
+
+        converter = mock.Mock()
+        converter.convert.return_value = Result()
+        out_dir = pdf.parent / f"out-{pipeline}"
+        out_dir.mkdir()
+        with mock.patch("builtins.print"):
+            ok = rpg2md.convert_single_pdf(pdf, out_dir, converter, _convert_args(), pipeline=pipeline)
+        self.assertTrue(ok)
+        return (out_dir / pdf.stem / f"{pdf.stem}.md").read_text(encoding="utf-8")
+
+    def test_visible_digital_text_detects_fonts_and_skips_scans(self):
+        digital = self._pdf([[
+            [("The ", "Helvetica"), ("guard", "Helvetica-Bold")],
+        ]])
+        scan = self._scan_pdf([{"image": True}] * 2)
+        ocr = self._scan_pdf([{"image": True, "text": 3}] * 2)
+        self.assertTrue(rpg2md.pdf_has_digital_font_layer(digital))
+        self.assertFalse(rpg2md.pdf_has_digital_font_layer(scan))
+        self.assertFalse(rpg2md.pdf_has_digital_font_layer(ocr))
+
+    def test_granite_v2_digital_pdf_recovers_styles_with_topleft_bbox(self):
+        """Digital PDF forced through granite-v2, with DocLang TOPLEFT provenance."""
+        line = "The guard draws a silver blade."
+        pdf = self._pdf([[
+            [("The ", "Helvetica"), ("guard", "Helvetica-Bold"), (" draws a ", "Helvetica"),
+             ("silver", "Helvetica-Oblique"), (" blade.", "Helvetica")],
+        ]])
+        box = self._to_topleft(self._line_box_bottomleft(0, line))
+        doc = self._doc_with_text(line, prov=_granite_prov(1, box, "TOPLEFT"))
+        md = self._convert_mocked(pdf, "granite-v2", doc)
+        self.assertIn("**guard**", md)
+        self.assertIn("*silver*", md)
+        self.assertNotIn("****", md)
+
+    def test_granite_v2_2b_recovers_styles_with_shifted_vlm_bbox(self):
+        """Slightly shifted Granite boxes still recover bold/italic on the 2B pipeline."""
+        phrase = "Attack with sword"
+        pdf = self._pdf([
+            [[(phrase, "Helvetica")]],
+            [[(phrase, "Helvetica-Bold")]],
+        ])
+        # Same phrase on page 2 is bold. A shifted TOPLEFT box must still pick that line,
+        # not the regular first occurrence on page 1.
+        box = self._to_topleft(self._line_box_bottomleft(0, phrase))
+        shifted = (box[0] - 10, box[1] - 8, box[2] + 12, box[3] + 9)
+        from docling_core.types.doc import DocItemLabel
+        from docling_core.types.doc.base import Size
+        from docling_core.types.doc.document import DoclingDocument
+
+        doc = DoclingDocument(name="shift")
+        doc.add_page(page_no=1, size=Size(width=self.PAGE_W, height=self.PAGE_H))
+        doc.add_page(page_no=2, size=Size(width=self.PAGE_W, height=self.PAGE_H))
+        doc.add_text(label=DocItemLabel.TEXT, text=phrase, prov=_granite_prov(1, self._to_topleft(self._line_box_bottomleft(0, phrase))))
+        doc.add_text(label=DocItemLabel.TEXT, text=phrase, prov=_granite_prov(2, shifted))
+        md = self._convert_mocked(pdf, "granite-v2-2b", doc)
+        self.assertIn(phrase, md)
+        self.assertIn(f"**{phrase}**", md)
+        self.assertEqual(md.count(f"**{phrase}**"), 1)
+
+    def test_granite_bbox_picks_the_styled_duplicate_on_the_same_page(self):
+        phrase = "Attack with sword"
+        pdf = self._pdf([[
+            [(phrase, "Helvetica")],
+            [(phrase, "Helvetica-Bold")],
+        ]])
+        regular = self._to_topleft(self._line_box_bottomleft(0, phrase))
+        bold = self._to_topleft(self._line_box_bottomleft(1, phrase))
+        from docling_core.types.doc import DocItemLabel
+        from docling_core.types.doc.base import Size
+        from docling_core.types.doc.document import DoclingDocument
+
+        doc = DoclingDocument(name="dup")
+        doc.add_page(page_no=1, size=Size(width=self.PAGE_W, height=self.PAGE_H))
+        # The VLM item is the second (bold) occurrence. Text-only matching would
+        # take the first regular line; the Granite bbox has to select the bold one.
+        doc.add_text(label=DocItemLabel.TEXT, text=phrase, prov=_granite_prov(1, bold))
+        rpg2md.apply_digital_font_styles(doc, pdf)
+        md = _save_doc_markdown(doc)
+        self.assertIn(f"**{phrase}**", md)
+        self.assertNotIn(f"***{phrase}***", md)
+
+    def test_missing_bbox_and_dummy_bbox_fall_back_to_text_matching(self):
+        from docling_core.types.doc import DocItemLabel, ProvenanceItem
+        from docling_core.types.doc.base import BoundingBox, Size
+        from docling_core.types.doc.document import DoclingDocument
+
+        pdf = self._pdf([[
+            [("Roll ", "Helvetica"), ("2d6", "Helvetica-Bold"), (" now.", "Helvetica")],
+        ]])
+        doc = DoclingDocument(name="nobox")
+        doc.add_page(page_no=1, size=Size(width=self.PAGE_W, height=self.PAGE_H))
+        doc.add_text(label=DocItemLabel.TEXT, text="Roll 2d6 now.")
+        dummy = ProvenanceItem(
+            page_no=1,
+            bbox=BoundingBox(l=0, t=0, r=0, b=0),
+            charspan=(0, 0),
+        )
+        doc.add_text(label=DocItemLabel.TEXT, text="Roll 2d6 now.", prov=dummy)
+        rpg2md.apply_digital_font_styles(doc, pdf)
+        md = _save_doc_markdown(doc)
+        self.assertEqual(md.count("Roll **2d6** now."), 2)
+
+    def test_bottomleft_modular_bbox_still_matches(self):
+        line = "The guard waits."
+        pdf = self._pdf([[
+            [("The ", "Helvetica"), ("guard", "Helvetica-Bold"), (" waits.", "Helvetica")],
+        ]])
+        box = self._line_box_bottomleft(0, line)
+        doc = self._doc_with_text(line, prov=_granite_prov(1, box, "BOTTOMLEFT"), name="modular")
+        rpg2md.apply_digital_font_styles(doc, pdf)
+        md = _save_doc_markdown(doc)
+        self.assertIn("The **guard** waits.", md)
+
+    def test_doclang_formatting_is_not_double_wrapped(self):
+        from docling_core.types.doc.common.formatting import Formatting
+
+        pdf = self._pdf([[
+            [("Hold the line", "Helvetica-Bold")],
+        ]])
+        box = self._to_topleft(self._line_box_bottomleft(0, "Hold the line"))
+        doc = self._doc_with_text(
+            "Hold the line",
+            prov=_granite_prov(1, box),
+            formatting=Formatting(bold=True, underline=True),
+        )
+        rpg2md.apply_digital_font_styles(doc, pdf)
+        item = next(item for item, _ in doc.iterate_items() if getattr(item, "text", None) == "Hold the line" or getattr(item, "children", None))
+        md = _save_doc_markdown(doc)
+        self.assertIn("Hold the line", md.replace("*", ""))
+        self.assertNotIn("****Hold the line****", md)
+        self.assertNotIn("**Hold the line**Hold", md)
+        # Existing DocLang underline is kept when bold is already present.
+        styled = [it for it, _ in doc.iterate_items() if getattr(it, "formatting", None)]
+        self.assertTrue(styled)
+        self.assertTrue(styled[0].formatting.bold)
+        self.assertTrue(styled[0].formatting.underline)
+
+    def test_doclang_inline_children_are_left_alone(self):
+        from docling_core.types.doc import DocItemLabel
+        from docling_core.types.doc.common.formatting import Formatting
+        from docling_core.types.doc.document import DoclingDocument
+        from docling_core.types.doc.base import Size
+
+        pdf = self._pdf([[
+            [("Roll ", "Helvetica"), ("2d6", "Helvetica-Bold")],
+        ]])
+        doc = DoclingDocument(name="inline")
+        doc.add_page(page_no=1, size=Size(width=self.PAGE_W, height=self.PAGE_H))
+        parent = doc.add_text(label=DocItemLabel.TEXT, text="")
+        inline = doc.add_inline_group(parent=parent)
+        doc.add_text(label=DocItemLabel.TEXT, text="Roll ", parent=inline)
+        doc.add_text(label=DocItemLabel.TEXT, text="2d6", parent=inline, formatting=Formatting(bold=True))
+        rpg2md.apply_digital_font_styles(doc, pdf)
+        md = _save_doc_markdown(doc)
+        self.assertIn("Roll **2d6**", md)
+        self.assertNotIn("****2d6****", md)
+        self.assertEqual(md.count("**2d6**"), 1)
+
+    def test_pure_scan_noops_without_extracting_font_spans(self):
+        from docling_core.types.doc import DocItemLabel
+        from docling_core.types.doc.document import DoclingDocument
+
+        pdf = self._scan_pdf([{"image": True}] * 2)
+        doc = DoclingDocument(name="scan")
+        doc.add_text(label=DocItemLabel.TEXT, text="The guard draws a blade.")
+        with mock.patch.object(rpg2md, "extract_pdf_font_spans") as extract:
+            styled = rpg2md.apply_digital_font_styles(doc, pdf)
+            md = self._convert_mocked(pdf, "granite-v2", doc)
+        self.assertEqual(styled, 0)
+        extract.assert_not_called()
+        self.assertIn("The guard draws a blade.", md)
+        self.assertNotIn("**", md)
+        self.assertNotIn("❌", md)
+
+    def test_ocr_layer_scan_noops_without_extracting_font_spans(self):
+        pdf = self._scan_pdf([{"image": True, "text": 3}] * 2)
+        from docling_core.types.doc import DocItemLabel
+        from docling_core.types.doc.document import DoclingDocument
+
+        doc = DoclingDocument(name="ocr")
+        doc.add_text(label=DocItemLabel.TEXT, text="Chapter One: Combat Rules")
+        with mock.patch.object(rpg2md, "extract_pdf_font_spans") as extract:
+            md = self._convert_mocked(pdf, "granite-v2-2b", doc)
+        extract.assert_not_called()
+        self.assertIn("Chapter One: Combat Rules", md)
+        self.assertNotIn("**", md)
+
+    def test_modular_digital_pdf_still_recovers_styles(self):
+        line = "The guard draws a silver blade."
+        pdf = self._pdf([[
+            [("The ", "Helvetica"), ("guard", "Helvetica-Bold"), (" draws a ", "Helvetica"),
+             ("silver", "Helvetica-Oblique"), (" blade.", "Helvetica")],
+        ]])
+        box = self._line_box_bottomleft(0, line)
+        doc = self._doc_with_text(line, prov=_granite_prov(1, box, "BOTTOMLEFT"), name="modular")
+        md = self._convert_mocked(pdf, "modular", doc)
+        self.assertIn("**guard**", md)
+        self.assertIn("*silver*", md)
+
+
 class TestConversionProgressBar(unittest.TestCase):
     """TTY progress bar vs plain non-TTY lines, with no ANSI carriage-return spam."""
 
