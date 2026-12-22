@@ -1089,5 +1089,441 @@ class TestWatermarkObjectRemoval(unittest.TestCase):
         self.assertEqual(rpg2md.clean_watermarks_from_images(None, self.temp_dir, self.pdf, {}), 0)
 
 
+def _pdf_escape(text):
+    return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _build_styled_pdf(pages):
+    """Build a digital PDF. pages: list of lines; each line is a list of (text, basefont) runs."""
+    objects = []
+
+    def add(body: bytes) -> int:
+        objects.append(body)
+        return len(objects)
+
+    font_ids = {}
+    page_ids = []
+    pages_placeholder = add(b"")
+    for lines in pages:
+        ops = []
+        y = 720
+        used = []
+        for line in lines:
+            x = 72
+            for text, basefont in line:
+                if basefont not in font_ids:
+                    font_ids[basefont] = add(
+                        b"<< /Type /Font /Subtype /Type1 /BaseFont /" + basefont.encode() + b" >>"
+                    )
+                used.append(basefont)
+                ops.append(
+                    f"BT /F{font_ids[basefont]} 12 Tf {x} {y} Td ({_pdf_escape(text)}) Tj ET"
+                )
+                x += max(8, len(text) * 7)
+            y -= 18
+        content_ops = ("\n".join(ops) + "\n").encode()
+        content = add(b"<< /Length " + str(len(content_ops)).encode() + b" >>\nstream\n" + content_ops + b"endstream")
+        fonts = b" ".join(
+            b"/F" + str(font_ids[name]).encode() + b" " + str(font_ids[name]).encode() + b" 0 R"
+            for name in dict.fromkeys(used)
+        )
+        page_ids.append(add(
+            b"<< /Type /Page /Parent " + str(pages_placeholder).encode() + b" 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << " + fonts + b" >> >> /Contents " + str(content).encode() + b" 0 R >>"
+        ))
+    kids = b" ".join(str(i).encode() + b" 0 R" for i in page_ids)
+    objects[pages_placeholder - 1] = b"<< /Type /Pages /Kids [" + kids + b"] /Count " + str(len(page_ids)).encode() + b" >>"
+    catalog = add(b"<< /Type /Catalog /Pages " + str(pages_placeholder).encode() + b" 0 R >>")
+
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += str(i).encode() + b" 0 obj\n" + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 " + str(len(objects) + 1).encode() + b"\n0000000000 65535 f \n"
+    for off in offsets:
+        out += f"{off:010d} 00000 n \n".encode()
+    out += b"trailer\n<< /Size " + str(len(objects) + 1).encode() + b" /Root " + str(catalog).encode() + b" 0 R >>\nstartxref\n" + str(xref).encode() + b"\n%%EOF\n"
+    return bytes(out)
+
+
+def _save_doc_markdown(doc):
+    temp_dir = Path(tempfile.mkdtemp())
+    try:
+        md_path = temp_dir / "out.md"
+        from docling_core.types.doc import ImageRefMode
+        rpg2md.save_markdown(doc, md_path, temp_dir / "assets", ImageRefMode.PLACEHOLDER)
+        return md_path.read_text(encoding="utf-8")
+    finally:
+        shutil.rmtree(temp_dir)
+
+
+class TestFontNameStyle(unittest.TestCase):
+    """Font-name bold/italic detection, including the RPG book samples and the Blackletter trap."""
+
+    def test_subset_prefix_and_bold_names(self):
+        for name in (
+            "/AEDLIR+ArialNarrow-Bold",
+            "/AGUUSY+Montserrat-Bold",
+            "/UWNFUC+Arial-BoldMT",
+            "Helvetica-Bold",
+            "Times-BoldItalic",
+        ):
+            bold, italic = rpg2md.font_name_style(name)
+            self.assertTrue(bold, name)
+            if "Italic" in name or "Oblique" in name:
+                self.assertTrue(italic, name)
+
+    def test_italic_names(self):
+        for name in (
+            "/FEECWD+MontserratItalic-Italic",
+            "/OLSTAK+ArialNarrow-Italic",
+            "Helvetica-Oblique",
+        ):
+            bold, italic = rpg2md.font_name_style(name)
+            self.assertFalse(bold, name)
+            self.assertTrue(italic, name)
+
+    def test_black_weight_is_bold_blackletter_is_not(self):
+        self.assertEqual(rpg2md.font_name_style("/SIGRXN+Montserrat-Black"), (True, False))
+        self.assertEqual(rpg2md.font_name_style("/BZERRH+JSL-Blackletter"), (False, False))
+        self.assertEqual(rpg2md.font_name_style("JSL-Blackletter"), (False, False))
+
+    def test_regular_and_medium_are_not_bold(self):
+        for name in (
+            "/HCIZBB+Montserrat-Medium",
+            "/NGMTVR+ArialNarrow",
+            "/VWCBNJ+Montserrat-Regular",
+            "/Oldnewspaperfont",
+            "Helvetica",
+        ):
+            self.assertEqual(rpg2md.font_name_style(name), (False, False), name)
+
+    def test_bold_italic_combined(self):
+        self.assertEqual(rpg2md.font_name_style("Helvetica-BoldOblique"), (True, True))
+        self.assertEqual(rpg2md.font_name_style("/ABCDEF+Arial-BoldItalicMT"), (True, True))
+
+
+class TestDigitalFontStyleOverlay(unittest.TestCase):
+    """Recover **bold**, *italic* and ***bold italic*** from digital PDF font spans."""
+
+    def _pdf(self, pages):
+        temp_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, temp_dir)
+        path = temp_dir / "styled.pdf"
+        path.write_bytes(_build_styled_pdf(pages))
+        return path
+
+    def test_parse_char_cells_from_synthetic_pdf(self):
+        pdf = self._pdf([[
+            [("Hello ", "Helvetica"), ("Bold", "Helvetica-Bold"), (" world", "Helvetica")],
+        ]])
+        pages = rpg2md.extract_pdf_font_spans(pdf)
+        text = "".join(ch for ch, _b, _i in pages[1])
+        self.assertIn("Hello Bold world", text.replace("  ", " "))
+        styles = {(ch, bold, italic) for ch, bold, italic in pages[1] if ch.strip()}
+        self.assertIn(("B", True, False), styles)
+        self.assertIn(("H", False, False), styles)
+
+    def test_mixed_inline_runs_in_paragraph(self):
+        from docling_core.types.doc import DocItemLabel
+        from docling_core.types.doc.document import DoclingDocument
+
+        pdf = self._pdf([[
+            [("Roll ", "Helvetica"), ("2d6", "Helvetica-Bold"), (" and add ", "Helvetica"),
+             ("Strength", "Helvetica-Oblique"), (".", "Helvetica")],
+        ]])
+        doc = DoclingDocument(name="mixed")
+        doc.add_text(label=DocItemLabel.TEXT, text="Roll 2d6 and add Strength.")
+        rpg2md.apply_digital_font_styles(doc, pdf)
+        md = _save_doc_markdown(doc)
+        self.assertIn("Roll **2d6** and add *Strength*.", md)
+        self.assertNotIn("**2d6****", md)
+
+    def test_bold_italic_and_adjacent_same_style_merge(self):
+        from docling_core.types.doc import DocItemLabel
+        from docling_core.types.doc.document import DoclingDocument
+
+        pdf = self._pdf([[
+            [("A ", "Helvetica"), ("critical", "Helvetica-BoldOblique"), (" hit", "Helvetica-BoldOblique")],
+        ]])
+        doc = DoclingDocument(name="bi")
+        doc.add_text(label=DocItemLabel.TEXT, text="A critical hit")
+        rpg2md.apply_digital_font_styles(doc, pdf)
+        md = _save_doc_markdown(doc)
+        self.assertIn("A ***critical hit***", md)
+        self.assertNotIn("***critical****** hit***", md)
+        self.assertNotIn("**critical****", md)
+
+    def test_trims_spaces_outside_markers(self):
+        from docling_core.types.doc import DocItemLabel
+        from docling_core.types.doc.document import DoclingDocument
+
+        pdf = self._pdf([[
+            [("Say ", "Helvetica"), ("hello", "Helvetica-Bold"), (" now", "Helvetica")],
+        ]])
+        doc = DoclingDocument(name="spaces")
+        doc.add_text(label=DocItemLabel.TEXT, text="Say hello now")
+        rpg2md.apply_digital_font_styles(doc, pdf)
+        md = _save_doc_markdown(doc)
+        self.assertIn("Say **hello** now", md)
+        self.assertNotIn("** hello**", md)
+        self.assertNotIn("**hello **", md)
+
+    def test_headings_and_code_are_not_wrapped(self):
+        from docling_core.types.doc.document import DoclingDocument
+
+        pdf = self._pdf([[
+            [("Combat Rules", "Helvetica-Bold")],
+            [("print('hi')", "Helvetica-Bold")],
+        ]])
+        doc = DoclingDocument(name="skip")
+        doc.add_heading(text="Combat Rules", level=1)
+        doc.add_code(text="print('hi')")
+        rpg2md.apply_digital_font_styles(doc, pdf)
+        md = _save_doc_markdown(doc)
+        self.assertIn("## Combat Rules", md)
+        self.assertNotIn("## **Combat Rules**", md)
+        self.assertIn("print('hi')", md)
+        self.assertNotIn("**print('hi')**", md)
+
+    def test_list_items_and_table_cells(self):
+        from docling_core.types.doc.document import DoclingDocument, TableCell, TableData
+
+        pdf = self._pdf([[
+            [("Take the ", "Helvetica"), ("sword", "Helvetica-Bold")],
+            [("AC", "Helvetica"), (" 16", "Helvetica-Bold")],
+        ]])
+        doc = DoclingDocument(name="blocks")
+        group = doc.add_list_group()
+        doc.add_list_item(text="Take the sword", parent=group)
+        cells = [
+            TableCell(text="AC", start_row_offset_idx=0, end_row_offset_idx=1,
+                      start_col_offset_idx=0, end_col_offset_idx=1, column_header=True),
+            TableCell(text="16", start_row_offset_idx=0, end_row_offset_idx=1,
+                      start_col_offset_idx=1, end_col_offset_idx=2, column_header=True),
+        ]
+        doc.add_table(data=TableData(num_rows=1, num_cols=2, table_cells=cells))
+        rpg2md.apply_digital_font_styles(doc, pdf)
+        md = _save_doc_markdown(doc)
+        self.assertIn("- Take the **sword**", md)
+        self.assertIn("**16**", md)
+
+    def test_hyphenation_and_line_wrap_keep_text(self):
+        from docling_core.types.doc import DocItemLabel
+        from docling_core.types.doc.document import DoclingDocument
+
+        pdf = self._pdf([[
+            [("The dragon is ", "Helvetica"), ("dan-", "Helvetica-Bold")],
+            [("gerous", "Helvetica-Bold"), (" in melee.", "Helvetica")],
+        ]])
+        doc = DoclingDocument(name="hyphen")
+        doc.add_text(label=DocItemLabel.TEXT, text="The dragon is dangerous in melee.")
+        rpg2md.apply_digital_font_styles(doc, pdf)
+        md = _save_doc_markdown(doc)
+        self.assertIn("dangerous", md)
+        self.assertNotIn("dan-", md)
+        # Either the bold span is recovered or the sentence stays plain; text is never dropped.
+        self.assertRegex(md, r"The dragon is (\*\*dangerous\*\*|dangerous) in melee\.")
+
+    def test_unmatched_text_falls_back_to_plain(self):
+        from docling_core.types.doc import DocItemLabel
+        from docling_core.types.doc.document import DoclingDocument
+
+        pdf = self._pdf([[
+            [("Completely different words", "Helvetica-Bold")],
+        ]])
+        doc = DoclingDocument(name="miss")
+        original = "This sentence is not in the PDF at all."
+        doc.add_text(label=DocItemLabel.TEXT, text=original)
+        rpg2md.apply_digital_font_styles(doc, pdf)
+        md = _save_doc_markdown(doc)
+        self.assertIn(original, md)
+        self.assertNotIn("**", md)
+
+    def test_ligature_mismatch_does_not_drop_text(self):
+        from docling_core.types.doc import DocItemLabel
+        from docling_core.types.doc.document import DoclingDocument
+
+        pdf = self._pdf([[
+            [("The ﬁnal blow", "Helvetica-Bold")],
+        ]])
+        doc = DoclingDocument(name="liga")
+        doc.add_text(label=DocItemLabel.TEXT, text="The final blow")
+        rpg2md.apply_digital_font_styles(doc, pdf)
+        md = _save_doc_markdown(doc)
+        self.assertIn("final blow", md)
+
+    def test_end_to_end_modular_conversion_recovers_styles(self):
+        """Digital PDF through Docling Layout & Tables, then the font-span overlay."""
+        if not rpg2md.is_model_installed(rpg2md.get_model("layout")):
+            self.skipTest("Docling Layout & Tables model is not installed")
+        pdf = self._pdf([[
+            [("The ", "Helvetica"), ("guard", "Helvetica-Bold"), (" draws a ", "Helvetica"),
+             ("silver", "Helvetica-Oblique"), (" blade.", "Helvetica")],
+        ]])
+        args = argparse.Namespace(
+            device="cpu", threads=2, no_images=True, scale=1.0, vlm="none", vlm_words=5,
+            table_mode="none", table_images=False, vlm_url=None, vlm_model=None,
+            pages=None, overwrite=True, no_headings=True,
+        )
+        converter = rpg2md.build_converter(args, "modular")
+        out_dir = pdf.parent / "out"
+        out_dir.mkdir()
+        ok = rpg2md.convert_single_pdf(pdf, out_dir, converter, args, pipeline="modular")
+        self.assertTrue(ok)
+        md = (out_dir / "styled" / "styled.md").read_text(encoding="utf-8")
+        self.assertIn("**guard**", md)
+        self.assertIn("*silver*", md)
+        self.assertNotIn("<!-- image -->", md)
+
+
+class TestConversionProgressBar(unittest.TestCase):
+    """TTY progress bar vs plain non-TTY lines, with no ANSI carriage-return spam."""
+
+    def test_tty_bar_includes_page_counts(self):
+        line = rpg2md.format_conversion_progress(
+            completed=42, total=234, message="Converting with Docling Layout & Tables",
+            elapsed_s=75, tty=True,
+        )
+        self.assertIn("42/234", line)
+        self.assertIn("Converting with Docling Layout & Tables", line)
+        self.assertTrue(any(ch in line for ch in "█#="))
+        self.assertNotIn("\x1b", line)
+
+    def test_non_tty_line_has_no_ansi_or_bar_art(self):
+        line = rpg2md.format_conversion_progress(
+            completed=42, total=234, message="Converting with Docling Layout & Tables",
+            elapsed_s=75, tty=False,
+        )
+        self.assertIn("42/234", line)
+        self.assertNotIn("\r", line)
+        self.assertNotIn("\x1b", line)
+        self.assertNotIn("█", line)
+
+    def test_progress_status_tty_rewrites_one_line(self):
+        buf = []
+
+        class FakeOut:
+            def isatty(self):
+                return True
+            def write(self, s):
+                buf.append(s)
+            def flush(self):
+                pass
+
+        with mock.patch("sys.stdout", FakeOut()):
+            status = rpg2md.ConversionProgress("Converting with Docling Layout & Tables")
+            status.set_pages(0, 10)
+            status.set_pages(3, 10)
+            status.close()
+        written = "".join(buf)
+        self.assertIn("\r", written)
+        self.assertIn("3/10", written)
+        self.assertNotIn("\x1b[", written)
+
+    def test_progress_status_non_tty_prints_plain_lines(self):
+        printed = []
+
+        class FakeOut:
+            def isatty(self):
+                return False
+            def write(self, s):
+                printed.append(s)
+            def flush(self):
+                pass
+
+        with mock.patch("sys.stdout", FakeOut()), mock.patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(str(x) for x in a) + "\n")):
+            status = rpg2md.ConversionProgress("Converting with Granite Docling v2 (500M)")
+            status.set_pages(1, 4)
+            status.set_pages(4, 4)
+            status.close()
+        written = "".join(printed)
+        self.assertNotIn("\r", written)
+        self.assertNotIn("\x1b", written)
+        self.assertIn("1/4", written)
+        self.assertIn("4/4", written)
+
+    def test_progress_callback_updates_from_docling_page_events(self):
+        from docling.datamodel.progress import PageCompletedProgress
+
+        status = rpg2md.ConversionProgress("Converting")
+        event = PageCompletedProgress(
+            document_index=1, document_name="book.pdf", page_no=2,
+            success=True, completed_pages=2, total_pages=9,
+        )
+        status.on_docling_progress(event)
+        self.assertEqual(status.completed, 2)
+        self.assertEqual(status.total, 9)
+        status.close()
+
+
+class TestNoImagesBothPipelines(unittest.TestCase):
+    """--no-images must omit <!-- image --> on both modular and granite-v2 conversion paths."""
+
+    def _convert_with_pictures(self, pipeline):
+        from docling_core.types.doc.document import DoclingDocument
+        from docling_core.types.doc import DocItemLabel
+
+        temp_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, temp_dir)
+        pdf = temp_dir / "book.pdf"
+        pdf.write_bytes(_build_pdf([{"text": 0}]))
+
+        doc = DoclingDocument(name="book")
+        doc.add_heading(text="Combat", level=1)
+        doc.add_text(label=DocItemLabel.TEXT, text="Roll initiative.")
+        doc.add_picture()
+        doc.add_text(label=DocItemLabel.TEXT, text="Then attack.")
+
+        class Result:
+            document = doc
+
+        converter = mock.Mock()
+        converter.convert.return_value = Result()
+        args = argparse.Namespace(
+            overwrite=True, pages=None, no_headings=True, no_images=True,
+            vlm="none", vlm_url=None, vlm_model=None, vlm_words=5,
+        )
+        out_dir = temp_dir / "out"
+        out_dir.mkdir()
+        with mock.patch("builtins.print"):
+            ok = rpg2md.convert_single_pdf(pdf, out_dir, converter, args, pipeline=pipeline)
+        self.assertTrue(ok)
+        return (out_dir / "book" / "book.md").read_text(encoding="utf-8")
+
+    def test_modular_no_images_omits_placeholder(self):
+        md = self._convert_with_pictures("modular")
+        self.assertNotIn("<!-- image -->", md)
+        self.assertNotIn("![", md)
+        self.assertIn("Roll initiative.", md)
+        self.assertIn("Then attack.", md)
+
+    def test_granite_v2_no_images_omits_placeholder(self):
+        md = self._convert_with_pictures("granite-v2")
+        self.assertNotIn("<!-- image -->", md)
+        self.assertNotIn("![", md)
+        self.assertIn("Roll initiative.", md)
+        self.assertIn("Then attack.", md)
+
+    def test_granite_v2_path_uses_save_markdown(self):
+        source = Path(rpg2md.__file__).read_text(encoding="utf-8")
+        convert_src = source.split("def convert_single_pdf", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn("save_markdown(", convert_src)
+        self.assertIn("ImageRefMode.PLACEHOLDER", convert_src)
+        self.assertNotIn("save_as_markdown", convert_src)
+        self.assertNotIn("export_to_markdown", convert_src)
+        save_src = source.split("def save_markdown(", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn('image_placeholder = "" if image_mode == ImageRefMode.PLACEHOLDER', save_src)
+
+    def test_build_converter_granite_v2_honors_no_images(self):
+        from docling.datamodel.base_models import InputFormat
+        args = argparse.Namespace(device="cpu", threads=2, no_images=True, scale=3.0, vlm="smolvlm", vlm_words=5)
+        opts = rpg2md.build_converter(args, "granite-v2").format_to_options[InputFormat.PDF].pipeline_options
+        self.assertFalse(opts.generate_picture_images)
+        self.assertFalse(opts.do_picture_description)
+
+
 if __name__ == "__main__":
     unittest.main()

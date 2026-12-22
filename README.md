@@ -13,6 +13,7 @@ Put your PDFs in a folder, answer a few questions, and RPG2MD does the rest:
 
 - **Checks each PDF for you.** Modern (digital) PDFs and scanned books are told apart automatically, and each goes to the model that suits it best. You don't need to know which is which.
 - **Keeps tables and headings.** Tables become Markdown tables, and heading levels (`#`, `##`, `###`) come from the PDF's bookmarks, its heading numbers or its font sizes.
+- **Keeps bold and italic on digital PDFs.** Modern PDFs keep their inline font styles, so emphasized words come out as `**bold**`, `*italic*` or `***bold italic***` in the Markdown.
 - **Saves every image at full quality**, named with a running number and the heading above it (`001_combat_rules.png`), so they are easy to find.
 - **Writes a short caption for each image** as its alt-text, using a small built-in AI model or your own AI server.
 - **Removes store watermarks automatically.** Online shops often stamp each page with a line such as your name and order number. RPG2MD spots a line that repeats at the top or bottom of most pages and removes it from the Markdown and from saved images, with no setting to turn on.
@@ -441,6 +442,7 @@ Docling does the heavy lifting: layout analysis, multi-column reading order, tab
 - **Numbered, meaningful image names** with captions as alt-text.
 - **Automatic store watermark removal**: a watermark line that repeats at the top or bottom of most pages, such as your name and order number, is removed from the Markdown and from saved images.
 - **Heading levels** from bookmarks, heading numbers or font sizes, written at their true depth.
+- **Bold and italic on digital PDFs**: stock Docling drops inline font styles on digital PDFs, so emphasized words come out plain. RPG2MD reads those font styles back and writes `**bold**`, `*italic*` and `***bold italic***` in the Markdown.
 - **A short wizard and presets** instead of dozens of Docling options, plus a one-time model screen so runs never stall on a silent download.
 
 ---
