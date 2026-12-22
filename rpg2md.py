@@ -2217,7 +2217,8 @@ def format_watermark_for_console(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Digital PDF bold / italic recovery (font-span overlay)
+# Bold / italic recovery from embedded PDF font spans
+# Runs on every pipeline when the PDF still has a visible digital text layer.
 # ---------------------------------------------------------------------------
 
 # Subset-embedded fonts are prefixed with six uppercase letters and a plus (PDF 32000-1 9.6.4).
@@ -2248,6 +2249,9 @@ _LIGATURES = str.maketrans({
     "\u00ad": "",
 })
 _INVISIBLE_TEXT_MODES = (3, 7)
+# Extra slack around a VLM/DocLang box, in PDF points, so a slightly shifted
+# Granite bbox still covers the matching character cells.
+_VLM_BBOX_SLACK = 18.0
 
 
 def font_name_style(font_name: str) -> Tuple[bool, bool]:
@@ -2301,14 +2305,55 @@ def font_name_style(font_name: str) -> Tuple[bool, bool]:
     return bold, italic
 
 
-def extract_pdf_font_spans(
+def pdf_has_digital_font_layer(
     pdf_path: Path,
     page_range: Optional[Tuple[int, int]] = None,
-) -> Dict[int, List[Tuple[str, bool, bool]]]:
-    """Read character-level font styles from a digital PDF with docling-parse.
+) -> bool:
+    """True when the PDF has visible embedded text with font metadata.
 
-    Returns ``{page_no: [(char, bold, italic), ...]}``. The PDF is opened once.
+    Pure scanned image pages, and scans whose only text is an invisible OCR
+    layer (render mode 3 or 7), return False so the bold/italic pass can no-op.
     """
+    try:
+        import pypdfium2
+        doc = pypdfium2.PdfDocument(str(pdf_path))
+    except Exception:
+        return False
+    try:
+        start, end = page_range or (1, len(doc))
+        first = max(1, start)
+        last = min(len(doc), end)
+        for page_no in range(first, last + 1):
+            page = doc[page_no - 1]
+            try:
+                _area, _images, text_modes = _page_object_summary(page)
+            finally:
+                page.close()
+            if any(mode not in _INVISIBLE_RENDER_MODES for mode in text_modes):
+                return True
+        return False
+    except Exception:
+        return False
+    finally:
+        doc.close()
+
+
+def _char_cell_box(rect: Any) -> Optional[Tuple[float, float, float, float]]:
+    """PDF character box as (left, bottom, right, top) in BOTTOMLEFT page points."""
+    if rect is None:
+        return None
+    xs = [getattr(rect, name, None) for name in ("r_x0", "r_x1", "r_x2", "r_x3")]
+    ys = [getattr(rect, name, None) for name in ("r_y0", "r_y1", "r_y2", "r_y3")]
+    if any(v is None for v in xs + ys):
+        return None
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _extract_pdf_font_pages(
+    pdf_path: Path,
+    page_range: Optional[Tuple[int, int]] = None,
+) -> Dict[int, Dict[str, Any]]:
+    """Read character-level font styles and BOTTOMLEFT boxes with docling-parse."""
     from docling_parse.pdf_parser import ContentConfig, ContentLevel, DoclingPdfParser
 
     start, end = page_range or (1, 9223372036854775807)
@@ -2326,10 +2371,11 @@ def extract_pdf_font_spans(
     )
     try:
         last = min(end, pdf_doc.number_of_pages())
-        pages: Dict[int, List[Tuple[str, bool, bool]]] = {}
+        pages: Dict[int, Dict[str, Any]] = {}
         for page_no in range(max(1, start), last + 1):
             page = pdf_doc.get_page(page_no)
             spans: List[Tuple[str, bool, bool]] = []
+            boxes: List[Optional[Tuple[float, float, float, float]]] = []
             prev_y = None
             for cell in page.char_cells:
                 mode = getattr(cell, "rendering_mode", 0) or 0
@@ -2340,14 +2386,21 @@ def extract_pdf_font_spans(
                     continue
                 bold, italic = font_name_style(getattr(cell, "font_name", "") or "")
                 rect = getattr(cell, "rect", None)
+                box = _char_cell_box(rect)
                 y = getattr(rect, "r_y0", None) if rect is not None else None
                 if prev_y is not None and y is not None and abs(y - prev_y) > 2 and spans and spans[-1][0] != "\n":
                     spans.append(("\n", False, False))
+                    boxes.append(None)
                 for ch in text:
                     spans.append((ch, bold, italic))
+                    boxes.append(box)
                 if y is not None:
                     prev_y = y
-            pages[page_no] = spans
+            height = 0.0
+            dimension = getattr(page, "dimension", None)
+            if dimension is not None:
+                height = float(getattr(dimension, "height", 0.0) or 0.0)
+            pages[page_no] = {"spans": spans, "boxes": boxes, "height": height}
         return pages
     finally:
         unload = getattr(pdf_doc, "unload", None)
@@ -2355,11 +2408,26 @@ def extract_pdf_font_spans(
             unload()
 
 
+def extract_pdf_font_spans(
+    pdf_path: Path,
+    page_range: Optional[Tuple[int, int]] = None,
+) -> Dict[int, List[Tuple[str, bool, bool]]]:
+    """Read character-level font styles from a digital PDF with docling-parse.
+
+    Returns ``{page_no: [(char, bold, italic), ...]}``. The PDF is opened once.
+    """
+    pages = _extract_pdf_font_pages(pdf_path, page_range)
+    return {page_no: data["spans"] for page_no, data in pages.items()}
+
+
 def _expand_style_chars(text: str) -> str:
     return unicodedata.normalize("NFKC", text or "").translate(_LIGATURES)
 
 
-def _styled_page_index(spans: List[Tuple[str, bool, bool]]) -> Tuple[str, List[Tuple[bool, bool]], List[bool]]:
+def _styled_page_index(
+    spans: List[Tuple[str, bool, bool]],
+    boxes: Optional[List[Optional[Tuple[float, float, float, float]]]] = None,
+) -> Tuple[str, List[Tuple[bool, bool]], List[bool], List[Optional[Tuple[float, float, float, float]]]]:
     """Compact a page into searchable characters plus a parallel style list.
 
     Line-break hyphens are marked so matching can skip them when Docling joined the word.
@@ -2367,7 +2435,8 @@ def _styled_page_index(spans: List[Tuple[str, bool, bool]]) -> Tuple[str, List[T
     chars: List[str] = []
     styles: List[Tuple[bool, bool]] = []
     skippable_hyphen: List[bool] = []
-    expanded: List[Tuple[str, bool, bool, bool]] = []
+    char_boxes: List[Optional[Tuple[float, float, float, float]]] = []
+    expanded: List[Tuple[str, bool, bool, bool, Optional[Tuple[float, float, float, float]]]] = []
     for i, (ch, bold, italic) in enumerate(spans):
         eol_hyphen = False
         if ch == "-":
@@ -2376,24 +2445,157 @@ def _styled_page_index(spans: List[Tuple[str, bool, bool]]) -> Tuple[str, List[T
         piece = _expand_style_chars(ch)
         if ch == "\n":
             continue
+        box = boxes[i] if boxes is not None and i < len(boxes) else None
         for ech in piece:
-            expanded.append((ech, bold, italic, eol_hyphen and ech == "-"))
-    for ch, bold, italic, hyphen in expanded:
+            expanded.append((ech, bold, italic, eol_hyphen and ech == "-", box))
+    for ch, bold, italic, hyphen, box in expanded:
         if ch.isspace():
             if chars and chars[-1] != " ":
                 chars.append(" ")
                 styles.append((False, False))
                 skippable_hyphen.append(False)
+                char_boxes.append(None)
             continue
         chars.append(ch)
         styles.append((bold, italic))
         skippable_hyphen.append(hyphen)
+        char_boxes.append(box)
     compact = "".join(chars).strip()
     # Rebuild lists to match the stripped compact string.
     joined = "".join(chars)
     lead = len(joined) - len(joined.lstrip())
     trail = len(joined.rstrip())
-    return compact, styles[lead:trail], skippable_hyphen[lead:trail]
+    return compact, styles[lead:trail], skippable_hyphen[lead:trail], char_boxes[lead:trail]
+
+
+def _box_overlaps(
+    box: Tuple[float, float, float, float],
+    region: Tuple[float, float, float, float],
+) -> bool:
+    return not (box[2] < region[0] or box[0] > region[2] or box[3] < region[1] or box[1] > region[3])
+
+
+def _expand_region(
+    region: Tuple[float, float, float, float],
+    slack: float,
+) -> Tuple[float, float, float, float]:
+    return (region[0] - slack, region[1] - slack, region[2] + slack, region[3] + slack)
+
+
+def _usable_bbox(bbox: Any) -> bool:
+    if bbox is None:
+        return False
+    width = abs(float(getattr(bbox, "r", 0.0)) - float(getattr(bbox, "l", 0.0)))
+    height = abs(float(getattr(bbox, "t", 0.0)) - float(getattr(bbox, "b", 0.0)))
+    return width >= 1.0 and height >= 1.0
+
+
+def _bbox_bottomleft(
+    bbox: Any,
+    page_height: float,
+) -> Optional[Tuple[float, float, float, float]]:
+    """Convert a Docling bbox to BOTTOMLEFT (left, bottom, right, top)."""
+    if not _usable_bbox(bbox):
+        return None
+    converted = bbox
+    origin = getattr(bbox, "coord_origin", None)
+    origin_name = getattr(origin, "value", origin)
+    if origin_name == "TOPLEFT" and page_height > 0 and hasattr(bbox, "to_bottom_left_origin"):
+        converted = bbox.to_bottom_left_origin(page_height)
+    left = min(float(converted.l), float(converted.r))
+    right = max(float(converted.l), float(converted.r))
+    bottom = min(float(converted.b), float(converted.t))
+    top = max(float(converted.b), float(converted.t))
+    if right - left < 1.0 or top - bottom < 1.0:
+        return None
+    return (left, bottom, right, top)
+
+
+def _item_search_region(item: Any, doc: DoclingDocument, page_heights: Dict[int, float]) -> Tuple[List[int], Optional[Tuple[float, float, float, float]]]:
+    pages = _item_page_numbers(item)
+    region = None
+    for prov in getattr(item, "prov", None) or []:
+        page_no = getattr(prov, "page_no", None)
+        bbox = getattr(prov, "bbox", None)
+        height = page_heights.get(page_no or 0, 0.0)
+        if not height and page_no in getattr(doc, "pages", {}):
+            size = getattr(doc.pages[page_no], "size", None)
+            height = float(getattr(size, "height", 0.0) or 0.0)
+        converted = _bbox_bottomleft(bbox, height)
+        if converted is not None:
+            region = converted
+            break
+    return pages, region
+
+
+def _occurrence_box(
+    boxes: List[Optional[Tuple[float, float, float, float]]],
+    start: int,
+    end: int,
+) -> Optional[Tuple[float, float, float, float]]:
+    selected = [box for box in boxes[start:end] if box is not None]
+    if not selected:
+        return None
+    return (
+        min(box[0] for box in selected),
+        min(box[1] for box in selected),
+        max(box[2] for box in selected),
+        max(box[3] for box in selected),
+    )
+
+
+def _region_overlap_score(
+    occurrence: Tuple[float, float, float, float],
+    region: Tuple[float, float, float, float],
+) -> Tuple[float, float]:
+    """Higher overlap, then nearer centers, wins. Slack lets a shifted VLM box still match."""
+    expanded = _expand_region(region, _VLM_BBOX_SLACK)
+    if not _box_overlaps(occurrence, expanded):
+        return (-1.0, float("-inf"))
+    ix1 = max(occurrence[0], region[0])
+    iy1 = max(occurrence[1], region[1])
+    ix2 = min(occurrence[2], region[2])
+    iy2 = min(occurrence[3], region[3])
+    overlap = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    ocx = (occurrence[0] + occurrence[2]) / 2.0
+    ocy = (occurrence[1] + occurrence[3]) / 2.0
+    rcx = (region[0] + region[2]) / 2.0
+    rcy = (region[1] + region[3]) / 2.0
+    distance = ((ocx - rcx) ** 2 + (ocy - rcy) ** 2) ** 0.5
+    return (overlap, -distance)
+
+
+def _match_item_in_region(
+    item_text: str,
+    compact: str,
+    styles: List[Tuple[bool, bool]],
+    boxes: List[Optional[Tuple[float, float, float, float]]],
+    region: Tuple[float, float, float, float],
+) -> Optional[List[Tuple[bool, bool]]]:
+    """Pick the occurrence of item_text whose PDF boxes best match the item bbox."""
+    needle = re.sub(r"\s+", " ", _expand_style_chars(item_text)).strip()
+    if not needle or not boxes or not any(boxes):
+        return None
+    best = None
+    best_score = (-1.0, float("-inf"))
+    start = 0
+    while True:
+        pos = compact.find(needle, start)
+        if pos < 0:
+            break
+        occ = _occurrence_box(boxes, pos, pos + len(needle))
+        if occ is not None:
+            score = _region_overlap_score(occ, region)
+            if score > best_score:
+                best_score = score
+                best = pos
+        start = pos + 1
+    if best is None or best_score[0] < 0:
+        return None
+    matched = _match_item_to_page(item_text, compact, styles, [False] * len(compact), best)
+    if matched is None:
+        return None
+    return matched[0]
 
 
 def _match_item_to_page(
@@ -2538,22 +2740,58 @@ def _markdown_from_runs(runs: List[Tuple[str, bool, bool]]) -> str:
     return "".join(parts)
 
 
+def _merged_formatting(existing: Any, bold: bool, italic: bool) -> Any:
+    """Keep DocLang underline/strike/script while applying PDF bold and italic."""
+    from docling_core.types.doc.common.formatting import Formatting
+
+    if existing is None:
+        return Formatting(bold=bold, italic=italic) if (bold or italic) else None
+    merged = existing.model_copy(deep=True) if hasattr(existing, "model_copy") else Formatting(
+        bold=bool(getattr(existing, "bold", False)),
+        italic=bool(getattr(existing, "italic", False)),
+        underline=bool(getattr(existing, "underline", False)),
+        strikethrough=bool(getattr(existing, "strikethrough", False)),
+        script=getattr(existing, "script", None),
+    )
+    merged.bold = bool(bold or getattr(existing, "bold", False))
+    merged.italic = bool(italic or getattr(existing, "italic", False))
+    return merged
+
+
+def _item_already_styled(item: Any) -> bool:
+    if getattr(item, "children", None):
+        return True
+    text = str(getattr(item, "text", "") or "")
+    return "**" in text or (text.startswith("*") and text.endswith("*") and len(text) > 2)
+
+
 def _apply_runs_to_text_item(doc: DoclingDocument, item: Any, runs: List[Tuple[str, bool, bool]]) -> None:
     from docling_core.types.doc.common.formatting import Formatting
 
     if not runs:
         return
+    existing = getattr(item, "formatting", None)
     if len(runs) == 1:
         _text, bold, italic = runs[0]
-        if bold or italic:
-            item.formatting = Formatting(bold=bold, italic=italic)
+        if bold or italic or (existing is not None and (getattr(existing, "bold", False) or getattr(existing, "italic", False))):
+            item.formatting = _merged_formatting(existing, bold or bool(getattr(existing, "bold", False)), italic or bool(getattr(existing, "italic", False)))
         return
     if not any(bold or italic for _t, bold, italic in runs):
         return
     item.text = ""
+    item.formatting = None
     inline = doc.add_inline_group(parent=item)
+    underline = bool(getattr(existing, "underline", False)) if existing is not None else False
+    strikethrough = bool(getattr(existing, "strikethrough", False)) if existing is not None else False
+    script = getattr(existing, "script", None) if existing is not None else None
     for text, bold, italic in runs:
-        formatting = Formatting(bold=bold, italic=italic) if (bold or italic) else None
+        formatting = None
+        if bold or italic or underline or strikethrough:
+            formatting = Formatting(
+                bold=bold, italic=italic, underline=underline, strikethrough=strikethrough,
+            )
+            if script is not None:
+                formatting.script = script
         doc.add_text(label=DocItemLabel.TEXT, text=text, parent=inline, formatting=formatting)
 
 
@@ -2572,34 +2810,57 @@ def apply_digital_font_styles(
     page_range: Optional[Tuple[int, int]] = None,
     page_spans: Optional[Dict[int, List[Tuple[str, bool, bool]]]] = None,
 ) -> int:
-    """Overlay PDF font-span bold/italic onto a digital DoclingDocument.
+    """Overlay PDF font-span bold/italic onto a DoclingDocument.
 
-    Unmatched items stay plain. Headings and code blocks are left unchanged.
+    Runs for modular and Granite Docling output whenever the PDF has a visible
+    digital text layer. Unmatched items stay plain. Headings and code blocks
+    are left unchanged. Existing DocLang formatting is kept and not wrapped twice.
     Returns the number of items or table cells that received style markup.
     """
+    page_boxes: Dict[int, List[Optional[Tuple[float, float, float, float]]]] = {}
+    page_heights: Dict[int, float] = {}
     try:
-        spans_by_page = page_spans if page_spans is not None else extract_pdf_font_spans(pdf_path, page_range)
+        if page_spans is not None:
+            spans_by_page = page_spans
+        else:
+            if not pdf_has_digital_font_layer(pdf_path, page_range):
+                return 0
+            extracted = _extract_pdf_font_pages(pdf_path, page_range)
+            spans_by_page = {page_no: data["spans"] for page_no, data in extracted.items()}
+            page_boxes = {page_no: data["boxes"] for page_no, data in extracted.items()}
+            page_heights = {page_no: float(data.get("height") or 0.0) for page_no, data in extracted.items()}
     except Exception:
         return 0
-    if not spans_by_page:
+    if not spans_by_page or not any(spans_by_page.values()):
         return 0
 
-    indexes = {page_no: _styled_page_index(spans) for page_no, spans in spans_by_page.items()}
+    indexes = {
+        page_no: _styled_page_index(spans, page_boxes.get(page_no))
+        for page_no, spans in spans_by_page.items()
+    }
     cursors = {page_no: 0 for page_no in indexes}
     default_pages = sorted(indexes)
     styled = 0
 
-    def match_text(text: str, pages: List[int]) -> Optional[List[Tuple[str, bool, bool]]]:
+    def match_text(
+        text: str,
+        pages: List[int],
+        region: Optional[Tuple[float, float, float, float]] = None,
+    ) -> Optional[List[Tuple[str, bool, bool]]]:
         search_pages = pages or default_pages
         for page_no in search_pages:
             if page_no not in indexes:
                 continue
-            compact, styles, hyphens = indexes[page_no]
-            matched = _match_item_to_page(text, compact, styles, hyphens, cursors[page_no])
-            if matched is None:
-                continue
-            item_styles, new_cursor = matched
-            cursors[page_no] = new_cursor
+            compact, styles, hyphens, boxes = indexes[page_no]
+            item_styles = None
+            if region is not None:
+                item_styles = _match_item_in_region(text, compact, styles, boxes, region)
+            if item_styles is None:
+                matched = _match_item_to_page(text, compact, styles, hyphens, cursors[page_no])
+                if matched is None:
+                    continue
+                item_styles, new_cursor = matched
+                cursors[page_no] = new_cursor
             return _runs_from_styles(text, item_styles)
         return None
 
@@ -2617,23 +2878,38 @@ def apply_digital_font_styles(
         text = getattr(item, "text", None)
         if not text or not str(text).strip():
             continue
-        # Items that already carry inline children were styled earlier.
-        if getattr(item, "children", None):
+        # Items that already carry inline children, or Markdown markers, were styled earlier.
+        if _item_already_styled(item):
             continue
-        runs = match_text(str(text), _item_page_numbers(item))
-        if not runs or not any(bold or italic for _t, bold, italic in runs):
+        pages, region = _item_search_region(item, doc, page_heights)
+        runs = match_text(str(text), pages, region)
+        if not runs:
+            continue
+        existing = getattr(item, "formatting", None)
+        already_bold = bool(getattr(existing, "bold", False)) if existing is not None else False
+        already_italic = bool(getattr(existing, "italic", False)) if existing is not None else False
+        if not any(bold or italic for _t, bold, italic in runs) and not (already_bold or already_italic):
             continue
         _apply_runs_to_text_item(doc, item, runs)
         styled += 1
 
     for table in getattr(doc, "tables", []) or []:
+        table_pages = _item_page_numbers(table) or default_pages
         for cell in table.data.table_cells:
             if isinstance(cell, RichTableCell):
                 continue
             text = cell.text or ""
-            if not text.strip():
+            if not text.strip() or "**" in text:
                 continue
-            runs = match_text(text, default_pages)
+            cell_region = None
+            cell_bbox = getattr(cell, "bbox", None)
+            page_no = table_pages[0] if table_pages else None
+            height = page_heights.get(page_no or 0, 0.0)
+            if not height and page_no in getattr(doc, "pages", {}):
+                size = getattr(doc.pages[page_no], "size", None)
+                height = float(getattr(size, "height", 0.0) or 0.0)
+            cell_region = _bbox_bottomleft(cell_bbox, height)
+            runs = match_text(text, table_pages, cell_region)
             if not runs or not any(bold or italic for _t, bold, italic in runs):
                 continue
             cell.text = _markdown_from_runs(runs)
@@ -2909,7 +3185,7 @@ def convert_single_pdf(
                 apply_vlm_heading_levels(doc, heading_mode, pdf_path)
             use_heading_levels, heading_notes = describe_heading_result(doc, heading_mode)
 
-            if pipeline not in VLM_PIPELINES:
+            if pdf_has_digital_font_layer(pdf_path, page_range):
                 progress.update_message("Recovering bold and italic")
                 apply_digital_font_styles(doc, pdf_path, page_range)
 
