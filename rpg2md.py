@@ -29,6 +29,7 @@ import platform
 import re
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 import warnings
@@ -85,8 +86,15 @@ from docling.datamodel.vlm_engine_options import MlxVlmEngineOptions, Transforme
 from docling.document_converter import DocumentConverter, PdfFormatOption
 from docling.pipeline.standard_pdf_pipeline import StandardPdfPipeline
 from docling.pipeline.vlm_pipeline import VlmPipeline
-from docling_core.types.doc import ImageRefMode
-from docling_core.types.doc.document import DoclingDocument, SectionHeaderItem, TitleItem
+from docling_core.types.doc import DocItemLabel, ImageRefMode
+from docling_core.types.doc.document import (
+    CodeItem,
+    DoclingDocument,
+    ListItem,
+    RichTableCell,
+    SectionHeaderItem,
+    TitleItem,
+)
 from docling_core.transforms.serializer.base import SerializationResult  # noqa: F401
 from docling_core.transforms.serializer.common import create_ser_result
 from docling_core.transforms.serializer.markdown import (
@@ -785,6 +793,140 @@ class LiveActivityStatus:
         self.stop_event.set()
         if self.thread:
             self.thread.join()
+
+
+def format_conversion_progress(
+    completed: int,
+    total: int,
+    message: str,
+    elapsed_s: float,
+    tty: bool = True,
+) -> str:
+    """One progress line: a bar on a TTY, a plain page count when output is redirected."""
+    mins, secs = divmod(int(elapsed_s), 60)
+    time_str = f"{mins:02d}:{secs:02d}"
+    counts = f"{completed}/{total} pages" if total else "pages pending"
+    if tty:
+        width = 20
+        filled = int(width * completed / total) if total else 0
+        filled = max(0, min(width, filled))
+        bar = "█" * filled + "░" * (width - filled)
+        return f"  [{bar}]  {counts}  {message}  {time_str}"
+    return f"  ▶ {message}: {counts} ({time_str})"
+
+
+class ConversionProgress:
+    """Page-level conversion progress. TTY rewrites one line; non-TTY prints plain lines."""
+
+    def __init__(self, message: str):
+        self.message = message
+        self.completed = 0
+        self.total = 0
+        self.start_time = time.time()
+        self.is_tty = sys.stdout.isatty()
+        self.stop_event = threading.Event()
+        self.thread = None
+        self._lock = threading.Lock()
+        self._last_plain = None
+        self._closed = False
+
+    def _elapsed(self) -> float:
+        return time.time() - self.start_time
+
+    def _render_tty(self) -> None:
+        line = format_conversion_progress(
+            self.completed, self.total, self.message, self._elapsed(), tty=True
+        )
+        sys.stdout.write("\r" + line[:120].ljust(120))
+        sys.stdout.flush()
+
+    def _render_plain(self, force: bool = False) -> None:
+        if not self.total and not force:
+            key = ("start", self.message)
+        else:
+            key = (self.completed, self.total, self.message)
+        if key == self._last_plain:
+            return
+        # On long books, print every page only for short runs; otherwise every 10 pages and the last page.
+        if (
+            not force
+            and self.total > 20
+            and self.completed not in (0, 1, self.total)
+            and self.completed % 10 != 0
+        ):
+            return
+        self._last_plain = key
+        print(format_conversion_progress(
+            self.completed, self.total, self.message, self._elapsed(), tty=False
+        ))
+
+    def _spin(self) -> None:
+        while not self.stop_event.wait(0.2):
+            if self.is_tty:
+                with self._lock:
+                    self._render_tty()
+
+    def _refresh(self, force_plain: bool = False) -> None:
+        if self._closed:
+            return
+        if self.is_tty:
+            self._render_tty()
+        else:
+            self._render_plain(force=force_plain)
+
+    def set_pages(self, completed: int, total: int) -> None:
+        with self._lock:
+            self.completed = max(0, completed)
+            self.total = max(0, total)
+            self._refresh()
+
+    def update_message(self, message: str) -> None:
+        with self._lock:
+            if message == self.message:
+                return
+            self.message = message
+            self._refresh(force_plain=True)
+
+    def on_docling_progress(self, event: Any) -> None:
+        kind = getattr(getattr(event, "kind", None), "value", getattr(event, "kind", None))
+        if kind == "page_completed" or event.__class__.__name__ == "PageCompletedProgress":
+            self.set_pages(int(event.completed_pages), int(event.total_pages))
+        elif kind == "enrichment_progress" or event.__class__.__name__ == "EnrichmentProgress":
+            label = getattr(event, "label", None) or "finishing conversion"
+            self.update_message(f"{label}: {event.completed_items}/{event.total_items}")
+        elif kind == "phase_started" or event.__class__.__name__ == "PhaseStartedProgress":
+            phase = getattr(getattr(event, "phase", None), "value", getattr(event, "phase", ""))
+            if phase in ("assemble", "enrich") and self.total and self.completed >= self.total:
+                self.update_message(self.message)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.stop_event.set()
+        if self.thread:
+            self.thread.join()
+        if self.is_tty:
+            sys.stdout.write("\r" + " " * 120 + "\r")
+            sys.stdout.flush()
+        elif self.total and self._last_plain != (self.completed or self.total, self.total, self.message):
+            print(format_conversion_progress(
+                self.completed or self.total, self.total, self.message, self._elapsed(), tty=False
+            ))
+
+    def __enter__(self):
+        self.start_time = time.time()
+        self.stop_event.clear()
+        if not self.is_tty:
+            print(f"  ▶ {self.message}...")
+        else:
+            self._render_tty()
+        self.thread = threading.Thread(target=self._spin, daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
 
 
 # ---------------------------------------------------------------------------
@@ -2075,6 +2217,431 @@ def format_watermark_for_console(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Digital PDF bold / italic recovery (font-span overlay)
+# ---------------------------------------------------------------------------
+
+# Subset-embedded fonts are prefixed with six uppercase letters and a plus (PDF 32000-1 9.6.4).
+_FONT_SUBSET_PREFIX_RE = re.compile(r"^[A-Z]{6}\+")
+_FONT_SEPARATORS_RE = re.compile(r"[-_,+ ]+")
+_FONT_TOKENS_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z][a-z]+|[a-z]+|\d+")
+_BOLD_WEIGHT_TOKENS = frozenset({
+    "bold", "black", "heavy", "extrabold", "ultrabold", "semibold", "demibold", "fat",
+})
+_ITALIC_TOKENS = frozenset({"italic", "ital", "oblique", "inclined", "kursiv", "slanted"})
+_FONT_PART_ABBREV = {
+    "b": (True, None),
+    "bd": (True, None),
+    "bi": (True, True),
+    "bdit": (True, True),
+    "blk": (True, None),
+    "i": (None, True),
+    "it": (None, True),
+    "ita": (None, True),
+    "obl": (None, True),
+}
+_LIGATURES = str.maketrans({
+    "\ufb00": "ff",
+    "\ufb01": "fi",
+    "\ufb02": "fl",
+    "\ufb03": "ffi",
+    "\ufb04": "ffl",
+    "\u00ad": "",
+})
+_INVISIBLE_TEXT_MODES = (3, 7)
+
+
+def font_name_style(font_name: str) -> Tuple[bool, bool]:
+    """Return (bold, italic) from a PDF font name.
+
+    Subset prefixes such as ``ABCDEF+`` are ignored. Style words are matched as
+    whole tokens so ``Montserrat-Black`` is bold, but ``JSL-Blackletter`` is a
+    typeface family and stays regular.
+    """
+    name = _FONT_SUBSET_PREFIX_RE.sub("", (font_name or "").lstrip("/"), count=1)
+    if not name:
+        return False, False
+
+    bold = False
+    italic = False
+    for part in _FONT_SEPARATORS_RE.split(name):
+        if not part:
+            continue
+        lowered = part.lower()
+        if "blackletter" in lowered:
+            continue
+        abbrev = _FONT_PART_ABBREV.get(lowered)
+        if abbrev is not None:
+            part_bold, part_italic = abbrev
+            if part_bold:
+                bold = True
+            if part_italic:
+                italic = True
+            continue
+        tokens = [token.lower() for token in _FONT_TOKENS_RE.findall(part)]
+        index = 0
+        while index < len(tokens):
+            token = tokens[index]
+            nxt = tokens[index + 1] if index + 1 < len(tokens) else ""
+            if token in ("semi", "demi") and nxt == "bold":
+                bold = True
+                index += 2
+                continue
+            if token in ("extra", "ultra") and nxt in ("bold", "black"):
+                bold = True
+                index += 2
+                continue
+            if token == "black" and nxt == "letter":
+                index += 2
+                continue
+            if token in _BOLD_WEIGHT_TOKENS:
+                bold = True
+            elif token in _ITALIC_TOKENS:
+                italic = True
+            index += 1
+    return bold, italic
+
+
+def extract_pdf_font_spans(
+    pdf_path: Path,
+    page_range: Optional[Tuple[int, int]] = None,
+) -> Dict[int, List[Tuple[str, bool, bool]]]:
+    """Read character-level font styles from a digital PDF with docling-parse.
+
+    Returns ``{page_no: [(char, bold, italic), ...]}``. The PDF is opened once.
+    """
+    from docling_parse.pdf_parser import ContentConfig, ContentLevel, DoclingPdfParser
+
+    start, end = page_range or (1, 9223372036854775807)
+    parser = DoclingPdfParser(loglevel="fatal")
+    pdf_doc = parser.load(
+        str(pdf_path),
+        content_config=ContentConfig(
+            char_cells_content_level=ContentLevel.COMPUTE_AND_MATERIALIZE,
+            word_cells_content_level=ContentLevel.SKIP,
+            line_cells_content_level=ContentLevel.SKIP,
+            shapes_content_level=ContentLevel.SKIP,
+            bitmaps_content_level=ContentLevel.SKIP,
+            include_bitmap_bytes=False,
+        ),
+    )
+    try:
+        last = min(end, pdf_doc.number_of_pages())
+        pages: Dict[int, List[Tuple[str, bool, bool]]] = {}
+        for page_no in range(max(1, start), last + 1):
+            page = pdf_doc.get_page(page_no)
+            spans: List[Tuple[str, bool, bool]] = []
+            prev_y = None
+            for cell in page.char_cells:
+                mode = getattr(cell, "rendering_mode", 0) or 0
+                if mode in _INVISIBLE_TEXT_MODES:
+                    continue
+                text = cell.text or ""
+                if not text:
+                    continue
+                bold, italic = font_name_style(getattr(cell, "font_name", "") or "")
+                rect = getattr(cell, "rect", None)
+                y = getattr(rect, "r_y0", None) if rect is not None else None
+                if prev_y is not None and y is not None and abs(y - prev_y) > 2 and spans and spans[-1][0] != "\n":
+                    spans.append(("\n", False, False))
+                for ch in text:
+                    spans.append((ch, bold, italic))
+                if y is not None:
+                    prev_y = y
+            pages[page_no] = spans
+        return pages
+    finally:
+        unload = getattr(pdf_doc, "unload", None)
+        if callable(unload):
+            unload()
+
+
+def _expand_style_chars(text: str) -> str:
+    return unicodedata.normalize("NFKC", text or "").translate(_LIGATURES)
+
+
+def _styled_page_index(spans: List[Tuple[str, bool, bool]]) -> Tuple[str, List[Tuple[bool, bool]], List[bool]]:
+    """Compact a page into searchable characters plus a parallel style list.
+
+    Line-break hyphens are marked so matching can skip them when Docling joined the word.
+    """
+    chars: List[str] = []
+    styles: List[Tuple[bool, bool]] = []
+    skippable_hyphen: List[bool] = []
+    expanded: List[Tuple[str, bool, bool, bool]] = []
+    for i, (ch, bold, italic) in enumerate(spans):
+        eol_hyphen = False
+        if ch == "-":
+            rest = "".join(c for c, _b, _i in spans[i + 1:i + 4])
+            eol_hyphen = rest.startswith("\n") or rest[:1] == "\n"
+        piece = _expand_style_chars(ch)
+        if ch == "\n":
+            continue
+        for ech in piece:
+            expanded.append((ech, bold, italic, eol_hyphen and ech == "-"))
+    for ch, bold, italic, hyphen in expanded:
+        if ch.isspace():
+            if chars and chars[-1] != " ":
+                chars.append(" ")
+                styles.append((False, False))
+                skippable_hyphen.append(False)
+            continue
+        chars.append(ch)
+        styles.append((bold, italic))
+        skippable_hyphen.append(hyphen)
+    compact = "".join(chars).strip()
+    # Rebuild lists to match the stripped compact string.
+    joined = "".join(chars)
+    lead = len(joined) - len(joined.lstrip())
+    trail = len(joined.rstrip())
+    return compact, styles[lead:trail], skippable_hyphen[lead:trail]
+
+
+def _match_item_to_page(
+    item_text: str,
+    compact: str,
+    styles: List[Tuple[bool, bool]],
+    skippable_hyphen: List[bool],
+    cursor: int,
+) -> Optional[Tuple[List[Tuple[bool, bool]], int]]:
+    """Find item_text in the page stream and return per-character styles for item_text."""
+    needle = _expand_style_chars(item_text)
+    needle_compact = re.sub(r"\s+", " ", needle).strip()
+    if not needle_compact:
+        return None
+
+    def search_from(start: int) -> Optional[int]:
+        pos = compact.find(needle_compact, start)
+        if pos >= 0:
+            return pos
+        # Retry while dropping line-break hyphens from the page stream.
+        if "-" not in compact:
+            return None
+        stripped_chars = []
+        index_map = []
+        for i, ch in enumerate(compact):
+            if skippable_hyphen[i]:
+                continue
+            stripped_chars.append(ch)
+            index_map.append(i)
+        stripped = "".join(stripped_chars)
+        # Map start cursor into stripped coordinates.
+        stripped_start = 0
+        while stripped_start < len(index_map) and index_map[stripped_start] < start:
+            stripped_start += 1
+        found = stripped.find(needle_compact.replace("-", ""), stripped_start)
+        if found < 0:
+            found = stripped.find(needle_compact, stripped_start)
+        if found < 0:
+            return None
+        return index_map[found]
+
+    pos = search_from(cursor)
+    if pos is None and cursor:
+        pos = search_from(0)
+    if pos is None:
+        return None
+
+    # Walk the original item text and assign styles from the matched page slice.
+    page_i = pos
+    item_styles: List[Tuple[bool, bool]] = []
+    for ch in item_text:
+        expanded = _expand_style_chars(ch)
+        if not expanded:
+            item_styles.append((False, False))
+            continue
+        if ch.isspace() or expanded.isspace():
+            item_styles.append((False, False))
+            if page_i < len(compact) and compact[page_i] == " ":
+                page_i += 1
+            continue
+        for ech in expanded:
+            while page_i < len(compact) and skippable_hyphen[page_i]:
+                page_i += 1
+            if page_i >= len(compact):
+                return None
+            if compact[page_i].lower() != ech.lower() and compact[page_i] != ech:
+                # Soft mismatch: keep going only if the characters are equivalent after expansion.
+                if _expand_style_chars(compact[page_i]).lower() != ech.lower():
+                    return None
+            item_styles.append(styles[page_i] if page_i < len(styles) else (False, False))
+            page_i += 1
+            # Remaining expanded chars of a ligature share the same style slot on the item char.
+            if len(expanded) > 1:
+                for _extra in expanded[1:]:
+                    while page_i < len(compact) and skippable_hyphen[page_i]:
+                        page_i += 1
+                    if page_i < len(compact):
+                        page_i += 1
+                break
+    if len(item_styles) != len(item_text):
+        return None
+    return item_styles, page_i
+
+
+def _runs_from_styles(text: str, styles: List[Tuple[bool, bool]]) -> List[Tuple[str, bool, bool]]:
+    """Merge adjacent characters with the same style and keep spaces outside markers."""
+    if not text:
+        return []
+    styled = list(styles)
+    # A space between two words of the same style stays inside that span ("***critical hit***").
+    for i, ch in enumerate(text):
+        if not ch.isspace():
+            continue
+        left = next((styled[j] for j in range(i - 1, -1, -1) if not text[j].isspace()), (False, False))
+        right = next((styled[j] for j in range(i + 1, len(text)) if not text[j].isspace()), (False, False))
+        styled[i] = left if left == right else (False, False)
+    runs: List[List[Any]] = []
+    for ch, (bold, italic) in zip(text, styled):
+        if runs and runs[-1][1] == bold and runs[-1][2] == italic:
+            runs[-1][0] += ch
+        else:
+            runs.append([ch, bold, italic])
+
+    # Move leading/trailing spaces of a styled run into neighbouring plain runs.
+    cleaned: List[Tuple[str, bool, bool]] = []
+    for text_run, bold, italic in runs:
+        if (bold or italic) and text_run:
+            lead = len(text_run) - len(text_run.lstrip())
+            trail = len(text_run) - len(text_run.rstrip())
+            core = text_run.strip()
+            if lead:
+                cleaned.append((text_run[:lead], False, False))
+            if core:
+                cleaned.append((core, bold, italic))
+            if trail:
+                cleaned.append((text_run[len(text_run) - trail:], False, False))
+        else:
+            cleaned.append((text_run, bold, italic))
+
+    merged: List[Tuple[str, bool, bool]] = []
+    for text_run, bold, italic in cleaned:
+        if not text_run:
+            continue
+        if merged and merged[-1][1] == bold and merged[-1][2] == italic:
+            merged[-1] = (merged[-1][0] + text_run, bold, italic)
+        else:
+            merged.append((text_run, bold, italic))
+    return merged
+
+
+def _markdown_from_runs(runs: List[Tuple[str, bool, bool]]) -> str:
+    parts = []
+    for text, bold, italic in runs:
+        if bold and italic:
+            parts.append(f"***{text}***")
+        elif bold:
+            parts.append(f"**{text}**")
+        elif italic:
+            parts.append(f"*{text}*")
+        else:
+            parts.append(text)
+    return "".join(parts)
+
+
+def _apply_runs_to_text_item(doc: DoclingDocument, item: Any, runs: List[Tuple[str, bool, bool]]) -> None:
+    from docling_core.types.doc.common.formatting import Formatting
+
+    if not runs:
+        return
+    if len(runs) == 1:
+        _text, bold, italic = runs[0]
+        if bold or italic:
+            item.formatting = Formatting(bold=bold, italic=italic)
+        return
+    if not any(bold or italic for _t, bold, italic in runs):
+        return
+    item.text = ""
+    inline = doc.add_inline_group(parent=item)
+    for text, bold, italic in runs:
+        formatting = Formatting(bold=bold, italic=italic) if (bold or italic) else None
+        doc.add_text(label=DocItemLabel.TEXT, text=text, parent=inline, formatting=formatting)
+
+
+def _item_page_numbers(item: Any) -> List[int]:
+    pages = []
+    for prov in getattr(item, "prov", None) or []:
+        page_no = getattr(prov, "page_no", None)
+        if page_no and page_no not in pages:
+            pages.append(page_no)
+    return pages
+
+
+def apply_digital_font_styles(
+    doc: DoclingDocument,
+    pdf_path: Path,
+    page_range: Optional[Tuple[int, int]] = None,
+    page_spans: Optional[Dict[int, List[Tuple[str, bool, bool]]]] = None,
+) -> int:
+    """Overlay PDF font-span bold/italic onto a digital DoclingDocument.
+
+    Unmatched items stay plain. Headings and code blocks are left unchanged.
+    Returns the number of items or table cells that received style markup.
+    """
+    try:
+        spans_by_page = page_spans if page_spans is not None else extract_pdf_font_spans(pdf_path, page_range)
+    except Exception:
+        return 0
+    if not spans_by_page:
+        return 0
+
+    indexes = {page_no: _styled_page_index(spans) for page_no, spans in spans_by_page.items()}
+    cursors = {page_no: 0 for page_no in indexes}
+    default_pages = sorted(indexes)
+    styled = 0
+
+    def match_text(text: str, pages: List[int]) -> Optional[List[Tuple[str, bool, bool]]]:
+        search_pages = pages or default_pages
+        for page_no in search_pages:
+            if page_no not in indexes:
+                continue
+            compact, styles, hyphens = indexes[page_no]
+            matched = _match_item_to_page(text, compact, styles, hyphens, cursors[page_no])
+            if matched is None:
+                continue
+            item_styles, new_cursor = matched
+            cursors[page_no] = new_cursor
+            return _runs_from_styles(text, item_styles)
+        return None
+
+    skip_types = (SectionHeaderItem, TitleItem, CodeItem)
+    for item, _level in doc.iterate_items():
+        if isinstance(item, skip_types):
+            continue
+        if not isinstance(item, (ListItem,)) and not hasattr(item, "text"):
+            continue
+        if isinstance(item, (SectionHeaderItem, TitleItem)):
+            continue
+        label = getattr(item, "label", None)
+        if label in (DocItemLabel.CODE, DocItemLabel.FORMULA, DocItemLabel.SECTION_HEADER, DocItemLabel.TITLE):
+            continue
+        text = getattr(item, "text", None)
+        if not text or not str(text).strip():
+            continue
+        # Items that already carry inline children were styled earlier.
+        if getattr(item, "children", None):
+            continue
+        runs = match_text(str(text), _item_page_numbers(item))
+        if not runs or not any(bold or italic for _t, bold, italic in runs):
+            continue
+        _apply_runs_to_text_item(doc, item, runs)
+        styled += 1
+
+    for table in getattr(doc, "tables", []) or []:
+        for cell in table.data.table_cells:
+            if isinstance(cell, RichTableCell):
+                continue
+            text = cell.text or ""
+            if not text.strip():
+                continue
+            runs = match_text(text, default_pages)
+            if not runs or not any(bold or italic for _t, bold, italic in runs):
+                continue
+            cell.text = _markdown_from_runs(runs)
+            styled += 1
+    return styled
+
+
+# ---------------------------------------------------------------------------
 # Main Conversion Workflow
 # ---------------------------------------------------------------------------
 
@@ -2331,12 +2898,20 @@ def convert_single_pdf(
             watermark_pages, watermark_boxes, cleaned_pdf = {}, {}, None
 
     try:
-        with LiveActivityStatus(f"Converting with {pipeline_label}"):
-            result = converter.convert(str(pdf_path), page_range=page_range)
+        with ConversionProgress(f"Converting with {pipeline_label}") as progress:
+            result = converter.convert(
+                str(pdf_path),
+                page_range=page_range,
+                progress_callback=progress.on_docling_progress,
+            )
             doc = result.document
             if pipeline in VLM_PIPELINES:
                 apply_vlm_heading_levels(doc, heading_mode, pdf_path)
             use_heading_levels, heading_notes = describe_heading_result(doc, heading_mode)
+
+            if pipeline not in VLM_PIPELINES:
+                progress.update_message("Recovering bold and italic")
+                apply_digital_font_styles(doc, pdf_path, page_range)
 
             image_mode = ImageRefMode.REFERENCED if not args.no_images else ImageRefMode.PLACEHOLDER
             # Flat ## headings (as Docling writes them), or each heading at its true level

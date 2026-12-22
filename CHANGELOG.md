@@ -7,8 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Conversion progress bar.** Long conversions show page progress in the terminal (`42/234 pages`) instead of a silent spinner. Redirected or non-TTY output prints plain progress lines and does not emit carriage-return or ANSI updates.
+- **Bold and italic on digital PDFs.** After Docling Layout & Tables conversion, RPG2MD reads character-level font names from the PDF and writes `**bold**`, `*italic*` and `***bold italic***` in paragraphs, list items and table cells. Headings and code stay unwrapped. Unmatched text is left plain.
+
 ### Fixed
-- **No Images** (`--no-images` / Keep images? No) no longer leaves `<!-- image -->` placeholders in the Markdown. Omitted pictures are dropped entirely, and surrounding headings, paragraphs, lists, tables and code keep normal spacing.
+- **No Images** (`--no-images` / Keep images? No) no longer leaves `<!-- image -->` placeholders in the Markdown. Omitted pictures are dropped entirely, and surrounding headings, paragraphs, lists, tables and code keep normal spacing. Verified on both the digital (`modular`) and scanned (`granite-v2`) conversion paths, which share the same Markdown export.
 
 ## [2.0.0] - 2026-12-14
 
