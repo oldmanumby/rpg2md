@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Bold and italic on digital PDFs.** After conversion, RPG2MD reads character-level font names from the PDF and writes `**bold**`, `*italic*` and `***bold italic***` in paragraphs, list items and table cells. This runs on Docling Layout & Tables and on Granite Docling v2 whenever the PDF still has a visible digital text layer. Headings and code stay unwrapped. Unmatched text is left plain. Pure scans with no digital font layer skip the pass.
 
 ### Fixed
+- **Heading levels on PDFs with a flat bookmark list.** When every bookmark sits at the same outline depth, RPG2MD no longer treats each bookmark as H1 and pushes unmatched headings to H5/H6. Levels are ranked from font size and weight, bookmarks still mark section headings, unmatched headings follow nearby bookmarked sizes, and the result is compacted into H1-H4 without unused gaps. Nested bookmark outlines keep their existing depths. The same rebuild runs on digital PDFs converted with `granite-v2` or `granite-v2-2b`, matching Granite headings to PDF lines by provenance and text.
+- **Forced `--pipeline` type label.** The Processing line now prints the detected PDF type (Digital or Scanned). When `--pipeline` is forced, a second line names the pipeline and model in use, so a digital book run through Granite is no longer labeled Scanned.
+- **Page progress on Granite Docling v2.** `granite-v2` and `granite-v2-2b` now drive the same page progress bar as the modular pipeline, including the VLM pipeline's per-page completion events.
 - **No Images** (`--no-images` / Keep images? No) no longer leaves `<!-- image -->` placeholders in the Markdown. Omitted pictures are dropped entirely, and surrounding headings, paragraphs, lists, tables and code keep normal spacing. Verified on both the digital (`modular`) and scanned (`granite-v2`) conversion paths, which share the same Markdown export.
 
 ## [2.0.0] - 2026-12-14
