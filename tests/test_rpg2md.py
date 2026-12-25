@@ -59,7 +59,7 @@ class TestRPG2MDHelpers(unittest.TestCase):
         try:
             args = argparse.Namespace(
                 vlm="local", vlm_url="http://localhost:11434/v1", vlm_model="llava", vlm_words=5,
-                no_images=False, no_headings=False, scan_quality="rough",
+                no_images=False, no_headings=False, scan_quality="rough", pipeline="granite-v2",
             )
             saved_file = rpg2md.save_preset(
                 name="test_preset", args=args, presets_dir=temp_dir, description="Test preset description"
@@ -69,13 +69,15 @@ class TestRPG2MDHelpers(unittest.TestCase):
             self.assertEqual(data["name"], "test_preset")
             self.assertEqual(data["description"], "Test preset description")
             self.assertEqual(set(data) - {"name", "description"}, set(rpg2md.PRESET_KEYS))
-            for removed in ("pipeline", "ocr", "scale", "naming_scheme", "custom_prefix", "device", "threads"):
+            self.assertEqual(data["pipeline"], "granite-v2")
+            for removed in ("ocr", "scale", "naming_scheme", "custom_prefix", "device", "threads"):
                 self.assertNotIn(removed, data)
 
             loaded = rpg2md.load_preset_file(saved_file, argparse.Namespace())
             self.assertEqual(loaded.vlm, "local")
             self.assertEqual(loaded.vlm_url, "http://localhost:11434/v1")
             self.assertEqual(loaded.scan_quality, "rough")
+            self.assertEqual(loaded.pipeline, "granite-v2")
             self.assertEqual(rpg2md.read_preset_description(saved_file), "Test preset description")
         finally:
             shutil.rmtree(temp_dir)
@@ -97,11 +99,13 @@ class TestRPG2MDHelpers(unittest.TestCase):
                 ns = rpg2md.load_preset_file(preset_file, argparse.Namespace())
             self.assertEqual(ns.vlm, "none")
             self.assertEqual(ns.no_headings, "auto")
-            for removed in ("pipeline", "naming_scheme", "scale", "ocr"):
+            self.assertEqual(ns.pipeline, "auto")
+            for removed in ("naming_scheme", "scale", "ocr"):
                 self.assertFalse(hasattr(ns, removed), msg=removed)
             note = " ".join(str(c.args[0]) for c in fake_print.call_args_list)
             self.assertIn("no longer uses", note)
-            self.assertIn("pipeline", note)
+            self.assertIn("ocr", note)
+            self.assertNotIn("pipeline", note)
 
             # Preset values become parser defaults; explicit flags still win
             parser = rpg2md.build_parser()
@@ -2144,6 +2148,186 @@ class TestForcedPipelineLabelsAndGraniteProgress(unittest.TestCase):
         self.assertIn("page_completed", text)
         convert_src = Path(rpg2md.__file__).read_text(encoding="utf-8").split("def convert_single_pdf", 1)[1]
         self.assertIn("progress_callback=progress.on_docling_progress", convert_src)
+
+
+class TestWizardPipelineQuestion(unittest.TestCase):
+    """Advanced Setup can pick --pipeline; Auto stays the default and still asks about scans."""
+
+    PIPELINE_PROMPT = "Pipeline:"
+    PIPELINE_OPTIONS = (
+        "Auto (detect each PDF)",
+        "Digital (Docling Layout & Tables)",
+        "Granite Docling v2 (500M)",
+        "Granite Docling v2 (2B), Rough scan",
+    )
+
+    def setUp(self):
+        self.temp_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.temp_dir)
+        self.input_dir = self.temp_dir / "_input"
+        self.output_dir = self.temp_dir / "_output"
+        self.presets_dir = self.temp_dir / "presets"
+        self.input_dir.mkdir()
+        self.output_dir.mkdir()
+        self.presets_dir.mkdir()
+        (self.input_dir / "scan.pdf").write_bytes(_build_pdf([{"image": True}]))
+
+    def _args(self, **kwargs):
+        ns = argparse.Namespace(
+            file=None, pipeline="auto", scan_quality="standard",
+            vlm="smolvlm", vlm_url=None, vlm_model=None, vlm_words=5,
+            no_images=False, no_headings="auto", pages=None, overwrite=False,
+        )
+        for key, value in kwargs.items():
+            setattr(ns, key, value)
+        return ns
+
+    def _run_wizard(self, answers, pdf_type=None, args=None, hardware_kind=None):
+        args = args or self._args()
+        pdf_type = rpg2md.PDF_SCANNED if pdf_type is None else pdf_type
+        remaining = list(answers)
+        printed = []
+
+        def fake_input(prompt=""):
+            printed.append(str(prompt))
+            if not remaining:
+                raise AssertionError(f"Wizard asked for more input than the test provided: {prompt!r}\n" + "\n".join(printed))
+            return remaining.pop(0)
+
+        with mock.patch.object(rpg2md, "get_presets_dir", return_value=self.presets_dir), \
+             mock.patch.object(rpg2md, "detect_pdf_type", return_value=pdf_type), \
+             mock.patch.object(rpg2md, "is_model_installed", return_value=True), \
+             mock.patch("builtins.input", side_effect=fake_input), \
+             mock.patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(str(x) for x in a))):
+            new_args, plan = rpg2md.run_interactive_wizard(
+                args, self.input_dir, self.output_dir, hardware_kind or rpg2md.HW_CPU
+            )
+        self.assertEqual(remaining, [], msg="Wizard did not consume every scripted answer")
+        return new_args, plan, "\n".join(printed)
+
+    def _advanced_answers(self, pipeline_choice="", scan_choice="1", save_preset="n", preset_name="", preset_desc=""):
+        answers = ["2", pipeline_choice]
+        if scan_choice is not None:
+            answers.append(scan_choice)
+        answers.extend(["1", "", "1", save_preset])
+        if save_preset.lower() in ("y", "yes"):
+            answers.extend([preset_name, preset_desc])
+        answers.append("")
+        return answers
+
+    def test_advanced_pipeline_menu_choices_map_to_cli_pipelines(self):
+        expected = {
+            "1": "auto",
+            "2": "modular",
+            "3": "granite-v2",
+            "4": "granite-v2-2b",
+        }
+        for choice, pipeline in expected.items():
+            with self.subTest(choice=choice, pipeline=pipeline):
+                scan_choice = "1" if pipeline == "auto" else None
+                args, plan, output = self._run_wizard(self._advanced_answers(choice, scan_choice=scan_choice))
+                self.assertIn(self.PIPELINE_PROMPT, output)
+                for idx, label in enumerate(self.PIPELINE_OPTIONS, 1):
+                    self.assertIn(f"[{idx}] {label}", output)
+                self.assertEqual(args.pipeline, pipeline)
+                if pipeline == "auto":
+                    self.assertEqual(plan[0][1], "granite-v2")
+                else:
+                    self.assertEqual(plan[0][1], pipeline)
+
+    def test_pipeline_defaults_to_auto(self):
+        parser_args = rpg2md.build_parser().parse_args([])
+        self.assertEqual(parser_args.pipeline, "auto")
+
+        args, plan, output = self._run_wizard(["1", "1", "1", "n", ""])
+        self.assertNotIn(self.PIPELINE_PROMPT, output)
+        self.assertEqual(args.pipeline, "auto")
+        self.assertEqual(plan[0][1], "granite-v2")
+
+        args, plan, output = self._run_wizard(self._advanced_answers("", scan_choice="1"))
+        self.assertIn(self.PIPELINE_PROMPT, output)
+        self.assertIn("Choice [DEFAULT=1]:", output)
+        self.assertEqual(args.pipeline, "auto")
+        self.assertEqual(plan[0][1], "granite-v2")
+
+    def test_ready_to_convert_summary_shows_chosen_pipeline(self):
+        args, _plan, output = self._run_wizard(self._advanced_answers("3", scan_choice=None))
+        self.assertEqual(args.pipeline, "granite-v2")
+        self.assertIn("-- Ready to Convert", output)
+        self.assertIn("  Pipeline    : granite-v2 (Granite Docling v2 (500M))", output)
+
+        args, _plan, output = self._run_wizard(self._advanced_answers("2", scan_choice=None), pdf_type=rpg2md.PDF_DIGITAL)
+        self.assertIn("  Pipeline    : modular (Docling Layout & Tables)", output)
+
+        args, _plan, output = self._run_wizard(self._advanced_answers("4", scan_choice=None))
+        self.assertIn("  Pipeline    : granite-v2-2b (Granite Docling v2 (2B))", output)
+
+        args, _plan, output = self._run_wizard(["1", "1", "1", "n", ""])
+        self.assertEqual(args.pipeline, "auto")
+        self.assertIn("  Pipeline    : auto (detect each PDF)", output)
+
+    def test_preset_saves_and_loads_pipeline_and_old_preset_defaults_to_auto(self):
+        args, _plan, _output = self._run_wizard(
+            self._advanced_answers("3", scan_choice=None, save_preset="y", preset_name="granite_run", preset_desc="Force Granite")
+        )
+        saved = self.presets_dir / "granite_run.json"
+        self.assertTrue(saved.exists())
+        data = json.loads(saved.read_text(encoding="utf-8"))
+        self.assertEqual(data["pipeline"], "granite-v2")
+        self.assertIn("pipeline", rpg2md.PRESET_KEYS)
+
+        loaded = rpg2md.load_preset_file(saved, argparse.Namespace())
+        self.assertEqual(loaded.pipeline, "granite-v2")
+
+        old_preset = self.presets_dir / "old_no_pipeline.json"
+        old_preset.write_text(json.dumps({
+            "name": "old_no_pipeline",
+            "vlm": "none",
+            "no_headings": "auto",
+            "scan_quality": "standard",
+        }), encoding="utf-8")
+        loaded_old = rpg2md.load_preset_file(old_preset, argparse.Namespace(pipeline="auto"))
+        self.assertEqual(loaded_old.pipeline, "auto")
+        self.assertEqual(loaded_old.vlm, "none")
+
+        parser = rpg2md.build_parser()
+        parser.set_defaults(**{k: v for k, v in vars(loaded_old).items() if v is not None or k in ("vlm_url", "vlm_model")})
+        self.assertEqual(parser.parse_args([]).pipeline, "auto")
+        self.assertEqual(parser.parse_args(["--pipeline", "modular"]).pipeline, "modular")
+
+    def test_forced_pipeline_skips_scanned_pdf_question(self):
+        for choice, pipeline in (("2", "modular"), ("3", "granite-v2"), ("4", "granite-v2-2b")):
+            with self.subTest(choice=choice, pipeline=pipeline):
+                args, plan, output = self._run_wizard(self._advanced_answers(choice, scan_choice=None))
+                self.assertEqual(args.pipeline, pipeline)
+                self.assertEqual(plan[0][1], pipeline)
+                self.assertNotIn("Scanned PDF detected. Choose a scan setting:", output)
+
+    def test_auto_pipeline_still_asks_scanned_pdf_question(self):
+        args, plan, output = self._run_wizard(
+            self._advanced_answers("1", scan_choice="2"),
+            hardware_kind=rpg2md.HW_CUDA,
+        )
+        self.assertEqual(args.pipeline, "auto")
+        self.assertIn("Scanned PDF detected. Choose a scan setting:", output)
+        self.assertEqual(args.scan_quality, "rough")
+        self.assertEqual(plan[0][1], "granite-v2-2b")
+
+        args, plan, output = self._run_wizard(["1", "1", "1", "n", ""])
+        self.assertIn("Scanned PDF detected. Choose a scan setting:", output)
+        self.assertEqual(args.pipeline, "auto")
+        self.assertEqual(plan[0][1], "granite-v2")
+
+    def test_cli_pipeline_flag_still_forces_plan_in_standard_setup(self):
+        args, plan, output = self._run_wizard(
+            ["1", "1", "n", ""],
+            args=self._args(pipeline="granite-v2"),
+        )
+        self.assertNotIn(self.PIPELINE_PROMPT, output)
+        self.assertNotIn("Scanned PDF detected. Choose a scan setting:", output)
+        self.assertEqual(args.pipeline, "granite-v2")
+        self.assertEqual(plan[0][1], "granite-v2")
+        self.assertIn("  Pipeline    : granite-v2 (Granite Docling v2 (500M))", output)
 
 
 if __name__ == "__main__":
