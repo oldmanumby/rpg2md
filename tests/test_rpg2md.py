@@ -652,6 +652,285 @@ Here is an image:
         self.assertEqual([lvl for _, lvl in self._levels(off)], [2, 3, 2])
         rpg2md.set_heading_mode("off")
 
+    # Real ShadowHack heading samples (titles, measured font sizes/fonts, bookmark membership).
+    # The source PDF is not stored in the repo; these fixtures stand in for it.
+    _SHADOWHACK_FLAT_BOOKMARKS = [
+        {"title": "Contents", "level": 0, "page_no": 6},
+        {"title": "Sheets & Aids", "level": 0, "page_no": 7},
+        {"title": "Characters", "level": 0, "page_no": 9},
+        {"title": "Dwarf", "level": 0, "page_no": 10},
+        {"title": "Elf", "level": 0, "page_no": 10},
+        {"title": "Goblin", "level": 0, "page_no": 10},
+        {"title": "Half-Orc", "level": 0, "page_no": 10},
+        {"title": "Core Lineages", "level": 0, "page_no": 10},
+        {"title": "Alchemist Class", "level": 0, "page_no": 22},
+        {"title": "Fighting Talents", "level": 0, "page_no": 35},
+        {"title": "Magic", "level": 0, "page_no": 73},
+        {"title": "Spellbooks and Canons", "level": 0, "page_no": 74},
+        {"title": "Spells", "level": 0, "page_no": 84},
+        {"title": "Monsters", "level": 0, "page_no": 135},
+        {"title": "Monster Templates", "level": 0, "page_no": 136},
+        {"title": "Monster Statistics", "level": 0, "page_no": 142},
+    ]
+    _SHADOWHACK_HEADINGS = [
+        # text, size, font, bookmarked
+        ("Contents", 33.15, "/Oldnewspaperfont", True),
+        ("Sheets & Aids", 12.34, "/LUBIZL+Montserrat-Bold", True),
+        ("Characters", 48.00, "/QGPETH+JSL-Blackletter", True),
+        ("Dwarf", 14.10, "/LUBIZL+Montserrat-Bold", True),
+        ("Elf", 14.10, "/LUBIZL+Montserrat-Bold", True),
+        ("Goblin", 14.10, "/LUBIZL+Montserrat-Bold", True),
+        ("Half-Orc", 14.10, "/LUBIZL+Montserrat-Bold", True),
+        ("Core Lineages", 33.15, "/Oldnewspaperfont", True),
+        ("Alchemist Class", 33.15, "/Oldnewspaperfont", True),
+        ("Fighting Talents", 33.15, "/Oldnewspaperfont", True),
+        ("One-Handed Melee Style", 12.34, "/LUBIZL+Montserrat-Bold", False),
+        ("Magic", 48.00, "/QGPETH+JSL-Blackletter", True),
+        ("Spellbooks and Canons", 33.15, "/Oldnewspaperfont", True),
+        ("Spells", 33.15, "/Oldnewspaperfont", True),
+        ("Abundant Growth", 12.34, "/LUBIZL+Montserrat-Bold", False),
+        ("Acid Burst", 12.34, "/LUBIZL+Montserrat-Bold", False),
+        ("Monsters", 48.00, "/QGPETH+JSL-Blackletter", True),
+        ("Monster Templates", 33.15, "/Oldnewspaperfont", True),
+        ("Amphibious", 12.34, "/LUBIZL+Montserrat-Bold", False),
+        ("Monster Statistics", 33.15, "/Oldnewspaperfont", True),
+        ("Abyssal Devourer", 12.34, "/LUBIZL+Montserrat-Bold", False),
+    ]
+
+    def _shadowhack_heading_doc(self, headings=None):
+        headings = headings or self._SHADOWHACK_HEADINGS
+        doc = self._heading_doc([("heading", text, 1) for text, _, _, _ in headings])
+        styles = [
+            rpg2md.HeadingVisualStyle(size=size, font_name=font)
+            for _, size, font, _ in headings
+        ]
+        return doc, styles
+
+    def test_flat_bookmark_outline_is_shallow(self):
+        """A single-level outline (ShadowHack: 96 bookmarks, all depth 0) is too shallow to trust."""
+        self.assertTrue(rpg2md.outline_is_too_shallow(self._SHADOWHACK_FLAT_BOOKMARKS))
+        nested = [
+            {"title": "Characters", "level": 0},
+            {"title": "Dwarf", "level": 1},
+            {"title": "Elf", "level": 1},
+            {"title": "Magic", "level": 0},
+            {"title": "Spells", "level": 1},
+        ]
+        self.assertFalse(rpg2md.outline_is_too_shallow(nested))
+        self.assertFalse(rpg2md.outline_is_too_shallow([]))
+        self.assertFalse(rpg2md.outline_is_too_shallow(None))
+
+    def test_flat_bookmarks_blend_with_font_size(self):
+        """Flat bookmarks must not dump every bookmarked heading to H1 or unmatched ones to H5/H6."""
+        doc, styles = self._shadowhack_heading_doc()
+        # Simulate Docling's current bookmark pass: every matched bookmark is H1, unmatched H5/H6.
+        for item, (_, _, _, bookmarked) in zip(
+            [i for i, _ in doc.iterate_items() if isinstance(i, rpg2md.SectionHeaderItem)],
+            self._SHADOWHACK_HEADINGS,
+        ):
+            item.level = 1 if bookmarked else 5
+
+        changed = rpg2md.refine_heading_levels(
+            doc, outline=self._SHADOWHACK_FLAT_BOOKMARKS, styles=styles
+        )
+        self.assertTrue(changed)
+        levels = dict(self._levels(doc))
+        used = set(levels.values())
+        self.assertTrue(used <= {1, 2, 3, 4}, used)
+        self.assertNotIn(5, used)
+        self.assertNotIn(6, used)
+        # Chapter-sized titles stay at the top; ancestry names sit under Characters.
+        self.assertEqual(levels["Characters"], 1)
+        self.assertEqual(levels["Magic"], 1)
+        self.assertEqual(levels["Monsters"], 1)
+        self.assertLess(levels["Characters"], levels["Dwarf"])
+        self.assertLess(levels["Characters"], levels["Core Lineages"])
+        self.assertEqual(levels["Dwarf"], levels["Elf"])
+        self.assertEqual(levels["Spells"], levels["Spellbooks and Canons"])
+        self.assertLess(levels["Magic"], levels["Spells"])
+        self.assertLess(levels["Spells"], levels["Abundant Growth"])
+        self.assertLess(levels["Monsters"], levels["Monster Templates"])
+        self.assertLess(levels["Monster Templates"], levels["Amphibious"])
+        # No consecutive jump such as H1 straight to H5, or H1 to H3 with nothing between.
+        ordered = [lvl for _, lvl in self._levels(doc)]
+        for prev, cur in zip(ordered, ordered[1:]):
+            self.assertLessEqual(cur, prev + 1, (prev, cur, ordered))
+
+    def test_nested_bookmarks_keep_bookmark_levels(self):
+        """A properly nested outline still wins; font ranking must not rewrite those levels."""
+        nested = [
+            {"title": "Characters", "level": 0, "page_no": 9},
+            {"title": "Dwarf", "level": 1, "page_no": 10},
+            {"title": "Elf", "level": 1, "page_no": 10},
+            {"title": "Core Lineages", "level": 1, "page_no": 10},
+            {"title": "Magic", "level": 0, "page_no": 73},
+            {"title": "Spells", "level": 1, "page_no": 84},
+            {"title": "Abundant Growth", "level": 2, "page_no": 84},
+        ]
+        headings = [
+            ("Characters", 48.00, "/QGPETH+JSL-Blackletter", True),
+            ("Dwarf", 14.10, "/LUBIZL+Montserrat-Bold", True),
+            ("Elf", 14.10, "/LUBIZL+Montserrat-Bold", True),
+            ("Core Lineages", 33.15, "/Oldnewspaperfont", True),
+            ("Magic", 48.00, "/QGPETH+JSL-Blackletter", True),
+            ("Spells", 33.15, "/Oldnewspaperfont", True),
+            ("Abundant Growth", 12.34, "/LUBIZL+Montserrat-Bold", True),
+        ]
+        doc, styles = self._shadowhack_heading_doc(headings)
+        expected = [1, 2, 2, 2, 1, 2, 3]
+        for item, level in zip(
+            [i for i, _ in doc.iterate_items() if isinstance(i, rpg2md.SectionHeaderItem)],
+            expected,
+        ):
+            item.level = level
+        changed = rpg2md.refine_heading_levels(doc, outline=nested, styles=styles)
+        self.assertFalse(changed)
+        self.assertEqual([lvl for _, lvl in self._levels(doc)], expected)
+
+    def test_unbookmarked_headings_rank_by_font_relative_to_bookmarks(self):
+        """Spell and monster names missing from a flat outline follow nearby bookmarked sizes."""
+        doc, styles = self._shadowhack_heading_doc()
+        rpg2md.refine_heading_levels(
+            doc, outline=self._SHADOWHACK_FLAT_BOOKMARKS, styles=styles
+        )
+        levels = dict(self._levels(doc))
+        # Same Montserrat-Bold size as Dwarf, but not bookmarked: still ranked with that cluster,
+        # not dropped to the deepest Markdown level.
+        self.assertEqual(levels["Abundant Growth"], levels["Acid Burst"])
+        self.assertEqual(levels["Amphibious"], levels["Abyssal Devourer"])
+        self.assertGreaterEqual(levels["Abundant Growth"], levels["Spells"])
+        self.assertLessEqual(levels["Abundant Growth"], 4)
+        self.assertLessEqual(levels["One-Handed Melee Style"], 4)
+        # Bookmarked Dwarf and unbookmarked spell titles share a font cluster, so they share a
+        # rank unless a bookmark hint lifts the bookmarked heading.
+        self.assertLessEqual(abs(levels["Dwarf"] - levels["Abundant Growth"]), 1)
+
+    def test_no_bookmark_fallback_still_uses_numbering_then_fonts(self):
+        """Without bookmarks the existing numbering rule still decides levels."""
+        doc = self._heading_doc([
+            ("heading", "1 Introduction", 2),
+            ("heading", "1.1 Scope", 3),
+            ("heading", "1.2 Goals", 3),
+            ("heading", "2 Rules", 2),
+            ("heading", "2.1 Combat", 3),
+            ("heading", "2.1.1 Initiative", 4),
+        ])
+        styles = [
+            rpg2md.HeadingVisualStyle(size=18.0, font_name="Times-Bold"),
+            rpg2md.HeadingVisualStyle(size=14.0, font_name="Times-Bold"),
+            rpg2md.HeadingVisualStyle(size=14.0, font_name="Times-Bold"),
+            rpg2md.HeadingVisualStyle(size=18.0, font_name="Times-Bold"),
+            rpg2md.HeadingVisualStyle(size=14.0, font_name="Times-Bold"),
+            rpg2md.HeadingVisualStyle(size=12.0, font_name="Times-Bold"),
+        ]
+        changed = rpg2md.refine_heading_levels(doc, outline=None, styles=styles)
+        self.assertFalse(changed)
+        report = rpg2md.assign_levels_from_numbering(doc)
+        self.assertEqual(report["numbered"], 6)
+        self.assertEqual([lvl for _, lvl in self._levels(doc)], [1, 2, 2, 1, 2, 3])
+
+        # Font-only fallback (no outline, numbering unused): larger type is a higher heading.
+        font_doc = self._heading_doc([
+            ("heading", "Characters", 1),
+            ("heading", "Dwarf", 1),
+            ("heading", "Core Lineages", 1),
+            ("heading", "Magic", 1),
+            ("heading", "Spells", 1),
+            ("heading", "Abundant Growth", 1),
+        ])
+        font_styles = [
+            rpg2md.HeadingVisualStyle(size=48.00, font_name="/QGPETH+JSL-Blackletter"),
+            rpg2md.HeadingVisualStyle(size=14.10, font_name="/LUBIZL+Montserrat-Bold"),
+            rpg2md.HeadingVisualStyle(size=33.15, font_name="/Oldnewspaperfont"),
+            rpg2md.HeadingVisualStyle(size=48.00, font_name="/QGPETH+JSL-Blackletter"),
+            rpg2md.HeadingVisualStyle(size=33.15, font_name="/Oldnewspaperfont"),
+            rpg2md.HeadingVisualStyle(size=12.34, font_name="/LUBIZL+Montserrat-Bold"),
+        ]
+        self.assertTrue(rpg2md.refine_heading_levels(font_doc, outline=[], styles=font_styles))
+        font_levels = dict(self._levels(font_doc))
+        self.assertEqual(font_levels["Characters"], 1)
+        self.assertEqual(font_levels["Magic"], 1)
+        self.assertLess(font_levels["Characters"], font_levels["Core Lineages"])
+        self.assertLessEqual(font_levels["Core Lineages"], font_levels["Dwarf"])
+        self.assertLess(font_levels["Spells"], font_levels["Abundant Growth"])
+        used = set(font_levels.values())
+        self.assertTrue(used <= {1, 2, 3, 4})
+        ordered = [lvl for _, lvl in self._levels(font_doc)]
+        for prev, cur in zip(ordered, ordered[1:]):
+            self.assertLessEqual(cur, prev + 1)
+
+    def test_heading_levels_capped_and_gaps_closed(self):
+        """Normal output stays in H1-H4 and does not keep unused levels such as H1 then H5."""
+        doc = self._heading_doc([
+            ("heading", "Part", 1),
+            ("heading", "Deep", 5),
+            ("heading", "Deeper", 6),
+            ("heading", "Also Deep", 5),
+        ])
+        rpg2md.compact_heading_levels(doc, max_level=4)
+        self.assertEqual([lvl for _, lvl in self._levels(doc)], [1, 2, 3, 2])
+
+    def test_granite_forced_headings_use_digital_fonts_when_bookmarks_are_flat(self):
+        """--headings on granite-v2 used to leave every heading at H1; digital fonts now rank them."""
+        doc = self._heading_doc([
+            ("heading", "Characters", 1),
+            ("heading", "Dwarf", 1),
+            ("heading", "Core Lineages", 1),
+            ("heading", "Spells", 1),
+            ("heading", "Abundant Growth", 1),
+        ])
+        styles = [
+            rpg2md.HeadingVisualStyle(size=48.00, font_name="/QGPETH+JSL-Blackletter"),
+            rpg2md.HeadingVisualStyle(size=14.10, font_name="/LUBIZL+Montserrat-Bold"),
+            rpg2md.HeadingVisualStyle(size=33.15, font_name="/Oldnewspaperfont"),
+            rpg2md.HeadingVisualStyle(size=33.15, font_name="/Oldnewspaperfont"),
+            rpg2md.HeadingVisualStyle(size=12.34, font_name="/LUBIZL+Montserrat-Bold"),
+        ]
+        outline = [
+            {"title": "Characters", "level": 0},
+            {"title": "Dwarf", "level": 0},
+            {"title": "Core Lineages", "level": 0},
+            {"title": "Spells", "level": 0},
+        ]
+        with mock.patch.object(rpg2md, "read_pdf_outline", return_value=outline), \
+             mock.patch.object(rpg2md, "pdf_has_digital_font_layer", return_value=True), \
+             mock.patch.object(rpg2md, "heading_styles_from_pdf", return_value=styles), \
+             mock.patch(
+                 "docling.models.stages.heading_hierarchy.heading_hierarchy_model.HeadingHierarchyModel.assign_heading_levels",
+                 side_effect=lambda document, parsed_pages=None, outline=None: document,
+             ):
+            rpg2md.apply_vlm_heading_levels(doc, rpg2md.HEADING_MODE_FORCED, Path("shadowhack.pdf"))
+        levels = dict(self._levels(doc))
+        self.assertEqual(levels["Characters"], 1)
+        self.assertLess(levels["Characters"], levels["Dwarf"])
+        self.assertLess(levels["Spells"], levels["Abundant Growth"])
+        self.assertTrue(set(levels.values()) <= {1, 2, 3, 4})
+        self.assertGreater(len(set(levels.values())), 1)
+
+    def test_granite_forced_headings_on_scan_keep_bookmark_pass_only(self):
+        """A scanned PDF has no digital fonts, so Granite keeps the bookmark/numbering pass."""
+        doc = self._heading_doc([
+            ("heading", "Characters", 1),
+            ("heading", "Dwarf", 1),
+        ])
+        outline = [{"title": "Characters", "level": 0}, {"title": "Dwarf", "level": 0}]
+
+        def assign_all_h1(document, parsed_pages=None, outline=None):
+            for item, _ in document.iterate_items():
+                if isinstance(item, rpg2md.SectionHeaderItem):
+                    item.level = 1
+            return document
+
+        with mock.patch.object(rpg2md, "read_pdf_outline", return_value=outline), \
+             mock.patch.object(rpg2md, "pdf_has_digital_font_layer", return_value=False), \
+             mock.patch.object(rpg2md, "heading_styles_from_pdf") as styles, \
+             mock.patch(
+                 "docling.models.stages.heading_hierarchy.heading_hierarchy_model.HeadingHierarchyModel.assign_heading_levels",
+                 side_effect=assign_all_h1,
+             ):
+            rpg2md.apply_vlm_heading_levels(doc, rpg2md.HEADING_MODE_FORCED, Path("scan.pdf"))
+        styles.assert_not_called()
+        self.assertEqual([lvl for _, lvl in self._levels(doc)], [1, 1])
 
     def test_cleanup_markdown_text_unmapped_glyphs(self):
         clean = rpg2md.cleanup_markdown_text
@@ -1784,6 +2063,87 @@ class TestNoImagesBothPipelines(unittest.TestCase):
         opts = rpg2md.build_converter(args, "granite-v2").format_to_options[InputFormat.PDF].pipeline_options
         self.assertFalse(opts.generate_picture_images)
         self.assertFalse(opts.do_picture_description)
+
+
+class TestForcedPipelineLabelsAndGraniteProgress(unittest.TestCase):
+    """Forced --pipeline must report the detected PDF type, and Granite must drive the page bar."""
+
+    def _pdf(self):
+        temp_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, temp_dir)
+        pdf = temp_dir / "book.pdf"
+        pdf.write_bytes(_build_pdf([{"text": 0}, {"text": 0}]))
+        return temp_dir, pdf
+
+    def _convert(self, pipeline, pdf_type, progress_events=None):
+        from docling_core.types.doc.document import DoclingDocument
+        from docling.datamodel.progress import PageCompletedProgress
+
+        temp_dir, pdf = self._pdf()
+        doc = DoclingDocument(name="book")
+        doc.add_heading(text="Combat", level=1)
+
+        class Result:
+            document = doc
+
+        def fake_convert(source, page_range=None, progress_callback=None, **kwargs):
+            if progress_callback and progress_events:
+                for completed, total in progress_events:
+                    progress_callback(PageCompletedProgress(
+                        document_index=1, document_name=pdf.name, page_no=completed,
+                        success=True, completed_pages=completed, total_pages=total,
+                    ))
+            return Result()
+
+        converter = mock.Mock()
+        converter.convert.side_effect = fake_convert
+        args = argparse.Namespace(
+            overwrite=True, pages=None, no_headings=True, no_images=True,
+            vlm="none", vlm_url=None, vlm_model=None, vlm_words=5,
+            pipeline=pipeline,
+        )
+        out_dir = temp_dir / "out"
+        out_dir.mkdir()
+        printed = []
+        with mock.patch.object(rpg2md, "detect_pdf_type", return_value=pdf_type), \
+             mock.patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(str(x) for x in a))):
+            ok = rpg2md.convert_single_pdf(pdf, out_dir, converter, args, pipeline=pipeline)
+        self.assertTrue(ok)
+        converter.convert.assert_called()
+        self.assertIn("progress_callback", converter.convert.call_args.kwargs)
+        return "\n".join(printed)
+
+    def test_forced_granite_on_digital_pdf_prints_detected_type_and_pipeline(self):
+        output = self._convert("granite-v2", rpg2md.PDF_DIGITAL)
+        self.assertIn("Type: Digital", output)
+        self.assertNotIn("Type: Scanned", output)
+        self.assertIn("Pipeline: granite-v2 (Granite Docling v2 (500M))", output)
+
+    def test_forced_granite_2b_on_scanned_pdf_prints_detected_type_and_pipeline(self):
+        output = self._convert("granite-v2-2b", rpg2md.PDF_SCANNED)
+        self.assertIn("Type: Scanned", output)
+        self.assertIn("Pipeline: granite-v2-2b (Granite Docling v2 (2B))", output)
+
+    def test_granite_v2_progress_callback_updates_page_bar(self):
+        output = self._convert("granite-v2", rpg2md.PDF_DIGITAL, progress_events=[(1, 2), (2, 2)])
+        self.assertIn("1/2", output)
+        self.assertIn("2/2", output)
+        self.assertIn("Converting with Granite Docling v2 (500M)", output)
+
+    def test_granite_v2_2b_progress_callback_updates_page_bar(self):
+        output = self._convert("granite-v2-2b", rpg2md.PDF_SCANNED, progress_events=[(1, 2), (2, 2)])
+        self.assertIn("1/2", output)
+        self.assertIn("2/2", output)
+
+    def test_vlm_pipeline_emits_page_completed_progress(self):
+        source = Path(rpg2md.__file__).resolve().parent / ".venv/lib/python3.12/site-packages/docling/pipeline/vlm_pipeline.py"
+        if not source.exists():
+            import docling.pipeline.vlm_pipeline as vlm
+            source = Path(vlm.__file__)
+        text = source.read_text(encoding="utf-8")
+        self.assertIn("page_completed", text)
+        convert_src = Path(rpg2md.__file__).read_text(encoding="utf-8").split("def convert_single_pdf", 1)[1]
+        self.assertIn("progress_callback=progress.on_docling_progress", convert_src)
 
 
 if __name__ == "__main__":

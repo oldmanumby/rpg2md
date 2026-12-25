@@ -888,14 +888,29 @@ class ConversionProgress:
             self._refresh(force_plain=True)
 
     def on_docling_progress(self, event: Any) -> None:
-        kind = getattr(getattr(event, "kind", None), "value", getattr(event, "kind", None))
-        if kind == "page_completed" or event.__class__.__name__ == "PageCompletedProgress":
-            self.set_pages(int(event.completed_pages), int(event.total_pages))
-        elif kind == "enrichment_progress" or event.__class__.__name__ == "EnrichmentProgress":
-            label = getattr(event, "label", None) or "finishing conversion"
-            self.update_message(f"{label}: {event.completed_items}/{event.total_items}")
-        elif kind == "phase_started" or event.__class__.__name__ == "PhaseStartedProgress":
+        if isinstance(event, dict):
+            kind = event.get("kind")
+            completed_pages = event.get("completed_pages")
+            total_pages = event.get("total_pages")
+            label = event.get("label")
+            completed_items = event.get("completed_items")
+            total_items = event.get("total_items")
+            phase = event.get("phase")
+            class_name = ""
+        else:
+            kind = getattr(getattr(event, "kind", None), "value", getattr(event, "kind", None))
+            completed_pages = getattr(event, "completed_pages", None)
+            total_pages = getattr(event, "total_pages", None)
+            label = getattr(event, "label", None)
+            completed_items = getattr(event, "completed_items", None)
+            total_items = getattr(event, "total_items", None)
             phase = getattr(getattr(event, "phase", None), "value", getattr(event, "phase", ""))
+            class_name = event.__class__.__name__
+        if kind == "page_completed" or class_name == "PageCompletedProgress":
+            self.set_pages(int(completed_pages), int(total_pages))
+        elif kind == "enrichment_progress" or class_name == "EnrichmentProgress":
+            self.update_message(f"{label or 'finishing conversion'}: {completed_items}/{total_items}")
+        elif kind == "phase_started" or class_name == "PhaseStartedProgress":
             if phase in ("assemble", "enrich") and self.total and self.completed >= self.total:
                 self.update_message(self.message)
 
@@ -1187,8 +1202,12 @@ def print_summary(args: argparse.Namespace, plan: List[Tuple[Path, str]], output
     print("-- Ready to Convert")
     print("------------------------------------------------------------")
     for pdf_path, pipeline in plan:
+        pdf_type = detect_pdf_type(pdf_path)
+        type_label = "Scanned" if pdf_type == PDF_SCANNED else "Digital"
         print(f"  File        : {pdf_path.name}")
-        print(f"  Type        : {get_type_label(pipeline)}")
+        print(f"  Type        : {type_label}")
+        if getattr(args, "pipeline", PIPELINE_AUTO) != PIPELINE_AUTO:
+            print(f"  Pipeline    : {pipeline} ({get_pipeline_label(pipeline)})")
         print(f"  Output      : {display_path(output_dir / pdf_path.stem)}/")
     print(f"  Captions    : {captions}")
     print(f"  Keep images : {'No' if args.no_images else 'Yes'}")
@@ -1652,13 +1671,53 @@ def resolve_heading_mode(setting: Any, pdf_path: Path) -> Tuple[str, str]:
     return HEADING_MODE_FALLBACK, "No bookmarks found: trying heading numbering, then font sizes"
 
 
+def _parsed_pages_from_conversion(conv_res) -> Dict[int, Any]:
+    """Parsed PDF pages still held for the heading-hierarchy stage, keyed by page number."""
+    pages = {}
+    for page in getattr(conv_res, "pages", []) or []:
+        parsed = getattr(page, "parsed_page", None)
+        page_no = getattr(page, "page_no", None)
+        if parsed is not None and page_no is not None:
+            pages[page_no] = parsed
+    return pages
+
+
+def _pdf_path_from_conversion(conv_res) -> Optional[Path]:
+    file = getattr(getattr(conv_res, "input", None), "file", None)
+    return Path(file) if file else None
+
+
+def _styles_are_usable(styles: Optional[List[Optional[Any]]]) -> bool:
+    if not styles:
+        return False
+    found = sum(1 for style in styles if style is not None and style.size > 0)
+    return found >= max(1, (len(styles) + 1) // 2)
+
+
+def _refine_converted_heading_levels(document, conv_res, outline) -> None:
+    """When bookmarks are missing or flat, rank headings by font size instead of bookmark depth."""
+    styles = heading_styles_from_parsed_pages(document, _parsed_pages_from_conversion(conv_res))
+    if not _styles_are_usable(styles):
+        pdf_path = _pdf_path_from_conversion(conv_res)
+        if pdf_path is not None:
+            styles = heading_styles_from_pdf(document, pdf_path)
+    if refine_heading_levels(document, outline=outline if outline is not None else [], styles=styles):
+        _heading_report["refined"] = True
+
+
 def _patched_heading_hierarchy_call(self, conv_res):
     """HeadingHierarchyModel.__call__ that honours the per-document heading mode."""
     if _heading_mode == HEADING_MODE_OFF:
         conv_res._pdf_outline = None
         return conv_res.document
+    outline = getattr(conv_res, "_pdf_outline", None)
     if _heading_mode != HEADING_MODE_FALLBACK:
-        return _original_heading_hierarchy_call(self, conv_res)
+        document = _original_heading_hierarchy_call(self, conv_res)
+        # Auto with bookmarks and --headings share this path. A nested outline stays
+        # authoritative; a flat outline is rebuilt from font size, with bookmarks as hints.
+        if outline_is_too_shallow(outline):
+            _refine_converted_heading_levels(document, conv_res, outline)
+        return document
 
     # No bookmarks: run Docling's font-style inference only (its bookmark and numbering signals
     # off), then let our numbering rule override the levels if enough headings are numbered.
@@ -1713,6 +1772,369 @@ def normalize_heading_levels(doc: DoclingDocument) -> int:
     for h in headings:
         h.level = h.level - shift
     return shift
+
+
+# Typical RPG books use at most four Markdown heading depths. A flat bookmark list
+# (every entry at the same outline depth) is not a usable hierarchy on its own.
+HEADING_OUTPUT_MAX_LEVEL = 4
+# Merge heading sizes closer than this fraction of the larger size. 12.3 pt and 14.1 pt
+# subsection titles in the same face should share a rank; 33 pt section titles should not.
+HEADING_SIZE_TOLERANCE = 0.15
+# A bookmarked heading is at least this deep-or-shallower section heading.
+BOOKMARK_SECTION_LEVEL = 2
+
+
+class HeadingVisualStyle:
+    """Font size and name of one detected heading, used to rank levels."""
+
+    __slots__ = ("size", "font_name", "bold")
+
+    def __init__(self, size: float, font_name: str = "", bold: Optional[bool] = None):
+        self.size = float(size or 0.0)
+        self.font_name = font_name or ""
+        if bold is None:
+            bold, _italic = font_name_style(self.font_name)
+        self.bold = bool(bold)
+
+
+def _outline_entry_level(entry: Any) -> int:
+    if isinstance(entry, dict):
+        return int(entry.get("level", 0) or 0)
+    return int(getattr(entry, "level", 0) or 0)
+
+
+def _outline_entry_title(entry: Any) -> str:
+    if isinstance(entry, dict):
+        return str(entry.get("title", "") or "")
+    return str(getattr(entry, "title", "") or "")
+
+
+def _normalize_heading_title(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def outline_is_too_shallow(outline: Optional[List[Any]]) -> bool:
+    """True when the PDF outline exists but uses only one depth, so it cannot encode hierarchy."""
+    if not outline:
+        return False
+    levels = {_outline_entry_level(entry) for entry in outline}
+    return len(levels) <= 1
+
+
+def compact_heading_levels(doc: DoclingDocument, max_level: int = HEADING_OUTPUT_MAX_LEVEL) -> None:
+    """Close unused heading levels and clamp anything deeper than max_level.
+
+    Levels 1, 5, 6 become 1, 2, 3. After compacting, values above max_level are clamped so
+    ordinary output stays in H1-H4.
+    """
+    headings = [item for item, _ in doc.iterate_items() if isinstance(item, SectionHeaderItem)]
+    if not headings:
+        return
+    used = sorted({h.level for h in headings})
+    mapping = {level: index + 1 for index, level in enumerate(used)}
+    for heading in headings:
+        heading.level = min(mapping[heading.level], max_level)
+
+
+def _cluster_heading_sizes(sizes: List[float], tolerance: float = HEADING_SIZE_TOLERANCE) -> Dict[float, int]:
+    """Map each size to a cluster index, largest cluster first."""
+    clusters: Dict[float, int] = {}
+    index = 0
+    previous: Optional[float] = None
+    for size in sorted({s for s in sizes if s > 0}, reverse=True):
+        if previous is not None and (previous - size) > tolerance * previous:
+            index += 1
+        clusters[size] = index
+        previous = size
+    return clusters
+
+
+def _rank_heading_styles(styles: List[Optional[HeadingVisualStyle]]) -> List[Optional[int]]:
+    """Rank heading styles: larger type first, then bold over regular. Returns 1-based ranks."""
+    present = [style for style in styles if style is not None and style.size > 0]
+    if not present:
+        return [None] * len(styles)
+    clusters = _cluster_heading_sizes([style.size for style in present])
+    keys = []
+    for style in styles:
+        if style is None or style.size <= 0:
+            keys.append(None)
+            continue
+        keys.append((clusters[style.size], 0 if style.bold else 1))
+    ranked_keys = {key: rank for rank, key in enumerate(sorted({k for k in keys if k is not None}), start=1)}
+    return [ranked_keys[key] if key is not None else None for key in keys]
+
+
+def _bookmarked_heading_indexes(headings: List[SectionHeaderItem], outline: Optional[List[Any]]) -> set:
+    """Indexes of headings whose titles match a bookmark, in document order."""
+    titles = {_normalize_heading_title(_outline_entry_title(entry)) for entry in (outline or [])}
+    titles.discard("")
+    matched = set()
+    used_titles = set()
+    for index, heading in enumerate(headings):
+        title = _normalize_heading_title(heading.text)
+        if title in titles and title not in used_titles:
+            matched.add(index)
+            used_titles.add(title)
+        elif title in titles:
+            matched.add(index)
+    return matched
+
+
+def _limit_heading_deepening(levels: List[int]) -> List[int]:
+    """Keep a heading from jumping more than one level deeper than the heading before it."""
+    repaired: List[int] = []
+    previous = 0
+    for level in levels:
+        if previous and level > previous + 1:
+            level = previous + 1
+        repaired.append(level)
+        previous = level
+    return repaired
+
+
+def refine_heading_levels(
+    doc: DoclingDocument,
+    outline: Optional[List[Any]] = None,
+    styles: Optional[List[Optional[HeadingVisualStyle]]] = None,
+) -> bool:
+    """Rebuild heading levels when bookmarks are missing or too shallow to encode hierarchy.
+
+    Nested outlines are left unchanged. A flat outline, or an empty outline with font styles,
+    is ranked by font size and weight. Bookmarked headings are treated as at least section-level
+    (H2 or shallower). Unbookmarked headings take the rank of their font relative to the rest.
+    Returns True when levels were rewritten.
+    """
+    if outline is None:
+        return False
+    nested = bool(outline) and not outline_is_too_shallow(outline)
+    if nested:
+        return False
+    if not outline and not styles:
+        return False
+
+    headings = [item for item, _ in doc.iterate_items() if isinstance(item, SectionHeaderItem)]
+    if not headings:
+        return False
+    if styles is None:
+        styles = [None] * len(headings)
+    if len(styles) < len(headings):
+        styles = list(styles) + [None] * (len(headings) - len(styles))
+
+    ranks = _rank_heading_styles(styles)
+    if all(rank is None for rank in ranks):
+        compact_heading_levels(doc)
+        return True
+
+    bookmarked = _bookmarked_heading_indexes(headings, outline) if outline else set()
+    new_levels: List[int] = []
+    last_rank = 1
+    for index, rank in enumerate(ranks):
+        level = rank if rank is not None else last_rank
+        last_rank = level
+        if index in bookmarked:
+            level = min(level, BOOKMARK_SECTION_LEVEL)
+        new_levels.append(max(1, level))
+
+    new_levels = _limit_heading_deepening(new_levels)
+    for heading, level in zip(headings, new_levels):
+        heading.level = level
+    compact_heading_levels(doc)
+    # Compacting can reopen a consecutive jump (1,3 -> 1,2 already compact). Repair again.
+    repaired = _limit_heading_deepening([h.level for h in headings])
+    for heading, level in zip(headings, repaired):
+        heading.level = min(level, HEADING_OUTPUT_MAX_LEVEL)
+    return True
+
+
+def heading_styles_from_parsed_pages(
+    doc: DoclingDocument,
+    parsed_pages: Optional[Dict[int, Any]],
+) -> List[Optional[HeadingVisualStyle]]:
+    """Read font size and name for each section heading from Docling parsed page lines."""
+    headings = [item for item, _ in doc.iterate_items() if isinstance(item, SectionHeaderItem)]
+    if not parsed_pages:
+        return [None] * len(headings)
+
+    styles: List[Optional[HeadingVisualStyle]] = []
+    for heading in headings:
+        styles.append(_heading_style_from_parsed_pages(heading, doc, parsed_pages))
+    return styles
+
+
+def _heading_style_from_parsed_pages(
+    heading: SectionHeaderItem,
+    doc: DoclingDocument,
+    parsed_pages: Dict[int, Any],
+) -> Optional[HeadingVisualStyle]:
+    if not heading.prov:
+        return None
+    prov = heading.prov[0]
+    parsed = parsed_pages.get(prov.page_no)
+    if parsed is None:
+        return None
+    page = doc.pages.get(prov.page_no) if getattr(doc, "pages", None) else None
+    page_height = None
+    if page is not None and getattr(page, "size", None) is not None:
+        page_height = page.size.height
+    elif getattr(parsed, "dimension", None) is not None:
+        page_height = parsed.dimension.height
+    if not page_height:
+        return None
+    try:
+        hbox = prov.bbox.to_top_left_origin(page_height)
+    except Exception:
+        return None
+
+    sizes: List[float] = []
+    fonts: List[str] = []
+    for cell in getattr(parsed, "textline_cells", []) or []:
+        text = (getattr(cell, "text", None) or "").strip()
+        if not text:
+            continue
+        try:
+            cbox = cell.rect.to_bounding_box().to_top_left_origin(page_height)
+        except Exception:
+            continue
+        if not hbox.overlaps(cbox):
+            continue
+        height = abs(getattr(cbox, "b", 0) - getattr(cbox, "t", 0))
+        if height <= 0:
+            rect = getattr(cell, "rect", None)
+            height = abs(getattr(rect, "r_y2", 0) - getattr(rect, "r_y0", 0))
+        if height > 0:
+            sizes.append(height)
+        font_name = getattr(cell, "font_name", "") or ""
+        if font_name:
+            fonts.append(font_name)
+    if not sizes:
+        return None
+    sizes.sort()
+    size = sizes[len(sizes) // 2]
+    font_name = fonts[0] if fonts else ""
+    return HeadingVisualStyle(size=size, font_name=font_name)
+
+
+def _extract_pdf_heading_lines(
+    pdf_path: Path,
+    page_range: Optional[Tuple[int, int]] = None,
+) -> Dict[int, Dict[str, Any]]:
+    """Read line text, font size, font name and BOTTOMLEFT boxes from a digital PDF."""
+    from docling_parse.pdf_parser import ContentConfig, ContentLevel, DoclingPdfParser
+
+    start, end = page_range or (1, 9223372036854775807)
+    parser = DoclingPdfParser(loglevel="fatal")
+    pdf_doc = parser.load(
+        str(pdf_path),
+        content_config=ContentConfig(
+            char_cells_content_level=ContentLevel.SKIP,
+            word_cells_content_level=ContentLevel.SKIP,
+            line_cells_content_level=ContentLevel.COMPUTE_AND_MATERIALIZE,
+            shapes_content_level=ContentLevel.SKIP,
+            bitmaps_content_level=ContentLevel.SKIP,
+            include_bitmap_bytes=False,
+        ),
+    )
+    try:
+        last = min(end, pdf_doc.number_of_pages())
+        pages: Dict[int, Dict[str, Any]] = {}
+        for page_no in range(max(1, start), last + 1):
+            page = pdf_doc.get_page(page_no)
+            height = 0.0
+            dimension = getattr(page, "dimension", None)
+            if dimension is not None:
+                height = float(getattr(dimension, "height", 0.0) or 0.0)
+            lines = []
+            for cell in getattr(page, "textline_cells", []) or []:
+                text = (getattr(cell, "text", None) or "").strip()
+                if not text:
+                    continue
+                box = None
+                size = 0.0
+                try:
+                    bb = cell.rect.to_bounding_box()
+                    box = (
+                        min(float(bb.l), float(bb.r)),
+                        min(float(bb.b), float(bb.t)),
+                        max(float(bb.l), float(bb.r)),
+                        max(float(bb.b), float(bb.t)),
+                    )
+                    size = abs(box[3] - box[1])
+                except Exception:
+                    rect = getattr(cell, "rect", None)
+                    size = abs(getattr(rect, "r_y2", 0.0) - getattr(rect, "r_y0", 0.0))
+                lines.append({
+                    "text": text,
+                    "size": size,
+                    "font_name": getattr(cell, "font_name", "") or "",
+                    "box": box,
+                })
+            pages[page_no] = {"lines": lines, "height": height}
+        return pages
+    finally:
+        unload = getattr(pdf_doc, "unload", None)
+        if callable(unload):
+            unload()
+
+
+def heading_styles_from_pdf(
+    doc: DoclingDocument,
+    pdf_path: Path,
+    page_range: Optional[Tuple[int, int]] = None,
+) -> List[Optional[HeadingVisualStyle]]:
+    """Match each section heading to a PDF text line and read its font size and name.
+
+    Granite Docling items are matched the same way as the bold/italic pass: provenance page
+    and box first, then heading text on that page. Used when parsed layout pages are gone
+    or were never produced (Granite Docling v2).
+    """
+    headings = [item for item, _ in doc.iterate_items() if isinstance(item, SectionHeaderItem)]
+    if not headings:
+        return []
+    try:
+        pages = _extract_pdf_heading_lines(Path(pdf_path), page_range)
+    except Exception:
+        return [None] * len(headings)
+    heights = {page_no: float(data.get("height") or 0.0) for page_no, data in pages.items()}
+    styles: List[Optional[HeadingVisualStyle]] = []
+    for heading in headings:
+        styles.append(_heading_style_from_pdf_lines(heading, doc, pages, heights))
+    return styles
+
+
+def _heading_style_from_pdf_lines(
+    heading: SectionHeaderItem,
+    doc: DoclingDocument,
+    pages: Dict[int, Dict[str, Any]],
+    heights: Dict[int, float],
+) -> Optional[HeadingVisualStyle]:
+    page_nos, region = _item_search_region(heading, doc, heights)
+    search_pages = page_nos or sorted(pages)
+    wanted = _normalize_heading_title(heading.text)
+    best = None
+    best_score = -1.0
+    for page_no in search_pages:
+        data = pages.get(page_no) or {}
+        for line in data.get("lines") or []:
+            score = 0.0
+            line_title = _normalize_heading_title(line.get("text", ""))
+            if wanted and line_title == wanted:
+                score += 2.0
+            elif wanted and line_title and (wanted in line_title or line_title in wanted):
+                score += 1.0
+            box = line.get("box")
+            if region is not None and box is not None:
+                overlap, _distance = _region_overlap_score(box, region)
+                if overlap > 0:
+                    score += 1.5
+            if score > best_score and line.get("size", 0) > 0:
+                best_score = score
+                best = line
+        if best is not None and best_score >= 2.0:
+            break
+    if best is None or best_score < 1.0:
+        return None
+    return HeadingVisualStyle(size=float(best["size"]), font_name=best.get("font_name") or "")
 
 
 def describe_heading_result(doc: DoclingDocument, mode: str) -> Tuple[bool, List[str]]:
@@ -3076,26 +3498,53 @@ def read_pdf_outline(pdf_path: Path) -> Optional[list]:
 def apply_vlm_heading_levels(doc: DoclingDocument, mode: str, pdf_path: Path) -> None:
     """Run the heading-level cascade on a Granite Docling v2 document.
 
-    The Granite pipeline has no heading-hierarchy stage and no font sizes, so: bookmarks (and,
-    when forced on, heading numbering) go through Docling's HeadingHierarchyModel after
-    conversion; in auto mode without bookmarks our heading-numbering rule runs, and when the
-    numbering is not usable the levels Granite Docling read from the page are kept.
+    The Granite pipeline has no heading-hierarchy stage. Bookmarks (and, when forced on,
+    heading numbering) go through Docling's HeadingHierarchyModel after conversion. When the
+    PDF still has a digital font layer, a missing or flat outline is then rebuilt from font
+    size and weight, matching Granite headings to PDF lines by provenance and text. In auto
+    mode without bookmarks our heading-numbering rule runs, and when the numbering is not
+    usable the levels Granite Docling read from the page are kept unless digital fonts can
+    rank them.
     """
     if mode == HEADING_MODE_OFF:
         return
+    outline = read_pdf_outline(pdf_path)
     if mode in (HEADING_MODE_FORCED, HEADING_MODE_BOOKMARKS):
         try:
             from docling.models.stages.heading_hierarchy.heading_hierarchy_model import HeadingHierarchyModel
             options = HeadingHierarchyOptions(enabled=True, use_style=False)
-            HeadingHierarchyModel(options).assign_heading_levels(doc, parsed_pages=None, outline=read_pdf_outline(pdf_path))
+            HeadingHierarchyModel(options).assign_heading_levels(doc, parsed_pages=None, outline=outline)
         except Exception as e:
             print(f"  ⚠️ Heading levels from bookmarks failed ({e}); keeping Granite Docling's levels.", file=sys.stderr)
+        _refine_vlm_heading_levels_from_fonts(doc, pdf_path, outline)
         return
     report = assign_levels_from_numbering(doc)
     if report is not None:
         _heading_report.update(method="numbering", **report)
-    else:
-        _heading_report.update(method="vlm")
+        return
+    if _refine_vlm_heading_levels_from_fonts(doc, pdf_path, outline):
+        _heading_report.update(method="font")
+        return
+    _heading_report.update(method="vlm")
+
+
+def _refine_vlm_heading_levels_from_fonts(
+    doc: DoclingDocument,
+    pdf_path: Path,
+    outline: Optional[list],
+) -> bool:
+    """On a digital PDF, rank Granite headings by font size when bookmarks cannot."""
+    try:
+        if not pdf_has_digital_font_layer(pdf_path):
+            return False
+    except Exception:
+        return False
+    if outline and not outline_is_too_shallow(outline):
+        return False
+    styles = heading_styles_from_pdf(doc, pdf_path)
+    if not _styles_are_usable(styles):
+        return False
+    return refine_heading_levels(doc, outline=outline if outline is not None else [], styles=styles)
 
 
 # ---------------------------------------------------------------------------
@@ -3120,7 +3569,11 @@ def convert_single_pdf(
 
     total_pages = get_pdf_page_count(pdf_path)
     page_info = f" ({total_pages} pages)" if total_pages > 0 else ""
-    print(f"\n▶ Processing: {pdf_path.name}{page_info} | Type: {get_type_label(pipeline)}")
+    pdf_type = detect_pdf_type(pdf_path)
+    type_label = "Scanned" if pdf_type == PDF_SCANNED else "Digital"
+    print(f"\n▶ Processing: {pdf_path.name}{page_info} | Type: {type_label}")
+    if getattr(args, "pipeline", PIPELINE_AUTO) != PIPELINE_AUTO:
+        print(f"  ▶ Pipeline: {pipeline} ({get_pipeline_label(pipeline)})")
     start_time = time.time()
 
     doc_project_dir.mkdir(parents=True, exist_ok=True)
@@ -3141,6 +3594,11 @@ def convert_single_pdf(
     except ValueError as e:
         print(f"  ❌ Error parsing page range: {e}", file=sys.stderr)
         return False
+    selected_pages = 0
+    if total_pages > 0:
+        first = max(1, page_range[0])
+        last = min(total_pages, page_range[1])
+        selected_pages = max(0, last - first + 1)
 
     pipeline_label = get_pipeline_label(pipeline)
 
@@ -3175,6 +3633,8 @@ def convert_single_pdf(
 
     try:
         with ConversionProgress(f"Converting with {pipeline_label}") as progress:
+            if selected_pages:
+                progress.set_pages(0, selected_pages)
             result = converter.convert(
                 str(pdf_path),
                 page_range=page_range,
