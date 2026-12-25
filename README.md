@@ -17,6 +17,7 @@ Put your PDFs in a folder, answer a few questions, and RPG2MD does the rest:
 - **Saves every image at full quality**, named with a running number and the heading above it (`001_combat_rules.png`), so they are easy to find.
 - **Writes a short caption for each image** as its alt-text, using a small built-in AI model or your own AI server.
 - **Removes store watermarks automatically.** Online shops often stamp each page with a line such as your name and order number. RPG2MD spots a line that repeats at the top or bottom of most pages and removes it from the Markdown and from saved images, with no setting to turn on.
+- **Removes running page numbers.** Footer or header numbers that slip into the Markdown, including `Page N` lines, are dropped when they follow the book's page sequence. Numbers that belong in the rules, tables or stat blocks stay.
 - **Runs on your computer.** The AI models download once and everything runs offline after that. Nothing about your PDFs is ever uploaded.
 
 Each book gets its own folder (`_output/<BookName>/`) with the Markdown file and an `_assets/` folder of images, ready for Obsidian, Zed, a static site generator or a wiki.
@@ -441,6 +442,7 @@ Docling does the heavy lifting: layout analysis, multi-column reading order, tab
 - **Self-contained book folders**: each PDF becomes `_output/<BookName>/` with its own `_assets/` folder and `.md` file.
 - **Numbered, meaningful image names** with captions as alt-text.
 - **Automatic store watermark removal**: a watermark line that repeats at the top or bottom of most pages, such as your name and order number, is removed from the Markdown and from saved images.
+- **Running page numbers**: footer or header numbers that leak into the Markdown are removed when they sit at the page edge and follow the book's page sequence.
 - **Heading levels** from bookmarks, heading numbers or font sizes, written at their true depth.
 - **Bold and italic on digital PDFs**: stock Docling drops inline font styles on digital PDFs, so emphasized words come out plain. RPG2MD reads those font styles back and writes `**bold**`, `*italic*` and `***bold italic***` in the Markdown. The same pass runs after Granite Docling when the PDF still has a digital text layer, and it skips pure scans.
 - **A short wizard and presets** instead of dozens of Docling options, plus a one-time model screen so runs never stall on a silent download.
