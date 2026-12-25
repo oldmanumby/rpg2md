@@ -2146,5 +2146,317 @@ class TestForcedPipelineLabelsAndGraniteProgress(unittest.TestCase):
         self.assertIn("progress_callback=progress.on_docling_progress", convert_src)
 
 
+def _build_shadowhack_footer_pdf(pages: int = 8, offset: int = -4, skip_pdf_pages=()):
+    """Tiny PDF modeled on ShadowHack: even printed numbers at the bottom left, odd at the bottom right.
+
+    PDF page N carries printed number N + offset, except skipped PDF pages which have no footer.
+    """
+    objects = []
+
+    def add(body: bytes) -> int:
+        objects.append(body)
+        return len(objects)
+
+    font = add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    pages_placeholder = add(b"")
+    kids = []
+    skip = set(skip_pdf_pages)
+    for i in range(pages):
+        pdf_page = i + 1
+        printed = pdf_page + offset
+        ops = f"BT /F1 11 Tf 36 520 Td (Body text on PDF page {pdf_page}.) Tj ET\n".encode()
+        if pdf_page not in skip and printed > 0:
+            x = 33 if printed % 2 == 0 else 378
+            ops += f"BT /F1 9 Tf {x} 24 Td ({printed}) Tj ET\n".encode()
+        content = add(b"<< /Length " + str(len(ops)).encode() + b" >>\nstream\n" + ops + b"endstream")
+        kids.append(add(
+            b"<< /Type /Page /Parent " + str(pages_placeholder).encode() + b" 0 R /MediaBox [0 0 419.5 595.3] "
+            b"/Resources << /Font << /F1 " + str(font).encode() + b" 0 R >> >> /Contents "
+            + str(content).encode() + b" 0 R >>"
+        ))
+    objects[pages_placeholder - 1] = (b"<< /Type /Pages /Kids [" + b" ".join(str(k).encode() + b" 0 R" for k in kids)
+                                      + b"] /Count " + str(pages).encode() + b" >>")
+    catalog = add(b"<< /Type /Catalog /Pages " + str(pages_placeholder).encode() + b" 0 R >>")
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += str(i).encode() + b" 0 obj\n" + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 " + str(len(objects) + 1).encode() + b"\n0000000000 65535 f \n"
+    for off in offsets:
+        out += f"{off:010d} 00000 n \n".encode()
+    out += (b"trailer\n<< /Size " + str(len(objects) + 1).encode() + b" /Root " + str(catalog).encode()
+            + b" 0 R >>\nstartxref\n" + str(xref).encode() + b"\n%%EOF\n")
+    return bytes(out)
+
+
+class TestRunningPageNumberRemoval(unittest.TestCase):
+    """Running page numbers that leak into body text are stripped on every pipeline."""
+
+    PAGE_W = 419.5
+    PAGE_H = 595.3
+
+    def _prov(self, page_no, bbox, origin="BOTTOMLEFT"):
+        return _granite_prov(page_no, bbox, origin)
+
+    def _footer_box(self, printed, origin="BOTTOMLEFT"):
+        # ShadowHack: even numbers at the left, odd at the right, y ~ 22-31.
+        if printed % 2 == 0:
+            box = (33.0, 22.0, 42.0, 31.0)
+        else:
+            box = (376.0, 22.0, 388.0, 31.0)
+        if origin == "TOPLEFT":
+            l, b, r, t = box
+            return (l, self.PAGE_H - t, r, self.PAGE_H - b)
+        return box
+
+    def _header_box(self, origin="BOTTOMLEFT"):
+        box = (200.0, 560.0, 220.0, 572.0)
+        if origin == "TOPLEFT":
+            l, b, r, t = box
+            return (l, self.PAGE_H - t, r, self.PAGE_H - b)
+        return box
+
+    def _body_box(self, origin="BOTTOMLEFT"):
+        box = (36.0, 400.0, 200.0, 414.0)
+        if origin == "TOPLEFT":
+            l, b, r, t = box
+            return (l, self.PAGE_H - t, r, self.PAGE_H - b)
+        return box
+
+    def _doc(self, pages, origin="BOTTOMLEFT", label=None, name="book"):
+        from docling_core.types.doc import DocItemLabel
+        from docling_core.types.doc.base import Size
+        from docling_core.types.doc.document import DoclingDocument
+
+        item_label = label or DocItemLabel.TEXT
+        doc = DoclingDocument(name=name)
+        for page_no, spec in pages.items():
+            doc.add_page(page_no=page_no, size=Size(width=self.PAGE_W, height=self.PAGE_H))
+            if spec.get("header") is not None:
+                doc.add_text(
+                    label=item_label, text=str(spec["header"]),
+                    prov=self._prov(page_no, spec.get("header_box") or self._header_box(origin), origin),
+                )
+            for text in spec.get("body", []):
+                doc.add_text(
+                    label=DocItemLabel.TEXT, text=text,
+                    prov=self._prov(page_no, self._body_box(origin), origin),
+                )
+            if spec.get("footer") is not None:
+                footer = spec["footer"]
+                printed = footer if isinstance(footer, int) else None
+                box = spec.get("footer_box") or (
+                    self._footer_box(printed, origin) if printed is not None else self._footer_box(2, origin)
+                )
+                doc.add_text(
+                    label=item_label, text=str(footer),
+                    prov=self._prov(page_no, box, origin),
+                )
+        return doc
+
+    def _markdown(self, doc):
+        temp_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, temp_dir)
+        md_path = temp_dir / "out.md"
+        rpg2md.strip_running_page_numbers(doc)
+        rpg2md.save_markdown(
+            doc=doc, filename=md_path, artifacts_dir=temp_dir / "assets",
+            image_mode=__import__("docling_core.types.doc", fromlist=["ImageRefMode"]).ImageRefMode.PLACEHOLDER,
+        )
+        return md_path.read_text(encoding="utf-8")
+
+    def _convert_mocked(self, pipeline, doc, pdf_bytes=None):
+        temp_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, temp_dir)
+        pdf = temp_dir / "ShadowHack.pdf"
+        pdf.write_bytes(pdf_bytes or _build_shadowhack_footer_pdf())
+
+        class Result:
+            document = doc
+
+        converter = mock.Mock()
+        converter.convert.return_value = Result()
+        out_dir = temp_dir / "out"
+        out_dir.mkdir()
+        with mock.patch("builtins.print"):
+            ok = rpg2md.convert_single_pdf(pdf, out_dir, converter, _convert_args(), pipeline=pipeline)
+        self.assertTrue(ok)
+        return (out_dir / "ShadowHack" / "ShadowHack.md").read_text(encoding="utf-8")
+
+    def test_footer_numbers_removed(self):
+        pages = {
+            n: {"body": [f"Rules on page {n}."], "footer": n - 4}
+            for n in range(5, 11)
+        }
+        md = self._markdown(self._doc(pages))
+        for n in range(5, 11):
+            self.assertIn(f"Rules on page {n}.", md)
+            self.assertNotRegex(md, rf"(?m)^\*\*{n - 4}\*\*$")
+            self.assertNotRegex(md, rf"(?m)^{n - 4}$")
+
+    def test_header_numbers_removed(self):
+        pages = {
+            n: {"header": n - 4, "body": [f"Chapter text {n}."]}
+            for n in range(5, 10)
+        }
+        md = self._markdown(self._doc(pages))
+        for n in range(5, 10):
+            self.assertIn(f"Chapter text {n}.", md)
+            self.assertNotRegex(md, rf"(?m)^{n - 4}$")
+
+    def test_page_n_style_removed(self):
+        pages = {
+            n: {"body": [f"Spell list {n}."], "footer": f"Page {n - 4}"}
+            for n in range(5, 10)
+        }
+        md = self._markdown(self._doc(pages))
+        self.assertNotIn("Page 1", md)
+        self.assertNotIn("Page 5", md)
+        self.assertIn("Spell list 5.", md)
+
+    def test_offset_and_skipped_pages_handled(self):
+        # Printed = PDF - 4. PDF pages 7 and 9 have no footer (skipped).
+        pages = {}
+        for n in range(5, 12):
+            spec = {"body": [f"Entry {n}."]}
+            if n not in (7, 9):
+                spec["footer"] = n - 4
+            pages[n] = spec
+        md = self._markdown(self._doc(pages))
+        for n in range(5, 12):
+            self.assertIn(f"Entry {n}.", md)
+        for printed in (1, 2, 3, 4, 6, 7):
+            self.assertNotRegex(md, rf"(?m)^{printed}$")
+
+    def test_real_numbers_kept_in_body_tables_and_stat_blocks(self):
+        from docling_core.types.doc import DocItemLabel, TableCell, TableData
+        from docling_core.types.doc.base import Size
+        from docling_core.types.doc.document import DoclingDocument
+
+        doc = DoclingDocument(name="keep")
+        for n in range(5, 10):
+            doc.add_page(page_no=n, size=Size(width=self.PAGE_W, height=self.PAGE_H))
+            doc.add_text(
+                label=DocItemLabel.TEXT, text=f"Encounter {n}.",
+                prov=self._prov(n, self._body_box()),
+            )
+            doc.add_text(
+                label=DocItemLabel.TEXT, text=str(n - 4),
+                prov=self._prov(n, self._footer_box(n - 4)),
+            )
+        # Lone body numbers that must survive: stat block, heading, list, mid-page text.
+        doc.add_heading(text="12", level=2)
+        doc.add_text(label=DocItemLabel.TEXT, text="12", prov=self._prov(6, self._body_box()))
+        doc.add_text(
+            label=DocItemLabel.TEXT,
+            text="AC 15, HP 12, ATK 1 bite (1d6), LV 2",
+            prov=self._prov(6, (36.0, 360.0, 300.0, 374.0)),
+        )
+        group = doc.add_list_group()
+        doc.add_list_item(text="12", parent=group, prov=self._prov(6, (48.0, 330.0, 70.0, 342.0)))
+        data = TableData(
+            num_rows=2, num_cols=2,
+            table_cells=[
+                TableCell(text="Gear Slots", start_row_offset_idx=0, end_row_offset_idx=1,
+                          start_col_offset_idx=0, end_col_offset_idx=1, column_header=True),
+                TableCell(text="Cost", start_row_offset_idx=0, end_row_offset_idx=1,
+                          start_col_offset_idx=1, end_col_offset_idx=2, column_header=True),
+                TableCell(text="12", start_row_offset_idx=1, end_row_offset_idx=2,
+                          start_col_offset_idx=0, end_col_offset_idx=1),
+                TableCell(text="7", start_row_offset_idx=1, end_row_offset_idx=2,
+                          start_col_offset_idx=1, end_col_offset_idx=2),
+            ],
+        )
+        doc.add_table(data=data, prov=self._prov(8, (36.0, 200.0, 380.0, 280.0)))
+        # Discounted Total 7 sitting in the body, same digits as an earlier footer.
+        doc.add_text(label=DocItemLabel.TEXT, text="Discounted Total",
+                     prov=self._prov(8, (36.0, 180.0, 160.0, 192.0)))
+        doc.add_text(label=DocItemLabel.TEXT, text="7",
+                     prov=self._prov(8, (36.0, 160.0, 50.0, 172.0)))
+
+        md = self._markdown(doc)
+        self.assertRegex(md, r"(?m)^#+ 12$")
+        self.assertRegex(md, r"(?m)^12$")
+        self.assertIn("AC 15, HP 12, ATK 1 bite (1d6), LV 2", md)
+        self.assertIn("- 12", md)
+        self.assertRegex(md, r"\|\s*12\s*\|\s*7\s*\|")
+        self.assertIn("Discounted Total", md)
+        self.assertRegex(md, r"(?m)^7$")
+        for printed in (1, 2, 3, 4, 5):
+            # Footer numbers themselves are gone; body 7 and table 12/7 stay.
+            if printed != 7:
+                self.assertNotRegex(md, rf"(?m)^{printed}$")
+
+    def test_granite_style_topleft_text_labels_lose_footer_numbers(self):
+        from docling_core.types.doc import DocItemLabel
+
+        pages = {
+            n: {"body": [f"Scan text {n}."], "footer": n - 4}
+            for n in range(5, 11)
+        }
+        doc = self._doc(pages, origin="TOPLEFT", label=DocItemLabel.TEXT, name="granite")
+        md = self._convert_mocked("granite-v2", doc)
+        for n in range(5, 11):
+            self.assertIn(f"Scan text {n}.", md)
+            self.assertNotRegex(md, rf"(?m)^{n - 4}$")
+
+    def test_granite_v2_2b_also_strips_running_page_numbers(self):
+        from docling_core.types.doc import DocItemLabel
+
+        pages = {
+            n: {"body": [f"Rough scan {n}."], "footer": f"Page {n}"}
+            for n in range(1, 6)
+        }
+        doc = self._doc(pages, origin="TOPLEFT", label=DocItemLabel.TEXT, name="granite-2b")
+        md = self._convert_mocked("granite-v2-2b", doc, pdf_bytes=_build_shadowhack_footer_pdf(pages=5, offset=0))
+        for n in range(1, 6):
+            self.assertIn(f"Rough scan {n}.", md)
+            self.assertNotIn(f"Page {n}", md)
+
+    def test_modular_convert_strips_mislabeled_footer_text(self):
+        pages = {
+            n: {"body": [f"Modular {n}."], "footer": n - 4}
+            for n in range(5, 10)
+        }
+        md = self._convert_mocked("modular", self._doc(pages))
+        self.assertIn("Modular 5.", md)
+        self.assertNotRegex(md, r"(?m)^1$")
+        self.assertNotRegex(md, r"(?m)^5$")
+
+    def test_bold_wrapped_footer_numbers_are_removed(self):
+        pages = {
+            n: {"body": [f"Styled {n}."], "footer": f"**{n - 4}**"}
+            for n in range(5, 9)
+        }
+        md = self._markdown(self._doc(pages))
+        self.assertIn("Styled 5.", md)
+        self.assertNotIn("**1**", md)
+        self.assertNotIn("**4**", md)
+
+    def test_fallback_without_bbox_uses_page_sequence(self):
+        from docling_core.types.doc import DocItemLabel
+        from docling_core.types.doc.base import Size
+        from docling_core.types.doc.document import DoclingDocument
+
+        from docling_core.types.doc import ProvenanceItem
+        from docling_core.types.doc.base import BoundingBox
+
+        dummy = lambda page_no: ProvenanceItem(
+            page_no=page_no, bbox=BoundingBox(l=0, t=0, r=0, b=0), charspan=(0, 0),
+        )
+        doc = DoclingDocument(name="nobox")
+        for n in range(5, 10):
+            doc.add_page(page_no=n, size=Size(width=self.PAGE_W, height=self.PAGE_H))
+            doc.add_text(label=DocItemLabel.TEXT, text=f"Plain {n}.", prov=dummy(n))
+            doc.add_text(label=DocItemLabel.TEXT, text=str(n - 4), prov=dummy(n))
+        md = self._markdown(doc)
+        self.assertIn("Plain 5.", md)
+        self.assertNotRegex(md, r"(?m)^1$")
+        self.assertNotRegex(md, r"(?m)^5$")
+
+
 if __name__ == "__main__":
     unittest.main()
+

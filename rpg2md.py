@@ -2633,6 +2633,188 @@ def clean_watermarks_from_images(
     return changed
 
 
+# Running page numbers sit in the top or bottom band of the page.
+PAGE_NUMBER_EDGE_FRACTION = 0.12
+# Need this many matching candidates before a running sequence is trusted.
+PAGE_NUMBER_MIN_MATCHES = 2
+_RUNNING_PAGE_NUMBER_RE = re.compile(
+    r"^[\s\-–—|\[\]().]*(?:page\s+)?(\d+)(?:\s*(?:/|of)\s*\d+)?[\s\-–—|\[\]().]*$",
+    re.IGNORECASE,
+)
+_MD_EMPHASIS_WRAP_RE = re.compile(r"^(\*{1,3}|_{1,3})(.*)\1$")
+_PROTECTED_PAGE_NUMBER_LABELS = None  # filled lazily from DocItemLabel
+
+
+def _strip_md_emphasis(text: str) -> str:
+    s = _normalize_ws(text)
+    while True:
+        m = _MD_EMPHASIS_WRAP_RE.match(s)
+        if not m:
+            return s
+        s = m.group(2).strip()
+
+
+def parse_running_page_number(text: str) -> Optional[int]:
+    """Return the integer if text is only a page number or 'Page N' style, else None."""
+    m = _RUNNING_PAGE_NUMBER_RE.match(_strip_md_emphasis(text or ""))
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except ValueError:
+        return None
+
+
+def _protected_page_number_labels():
+    global _PROTECTED_PAGE_NUMBER_LABELS
+    if _PROTECTED_PAGE_NUMBER_LABELS is None:
+        _PROTECTED_PAGE_NUMBER_LABELS = {
+            DocItemLabel.SECTION_HEADER,
+            DocItemLabel.TITLE,
+            DocItemLabel.LIST_ITEM,
+            DocItemLabel.TABLE,
+            DocItemLabel.PICTURE,
+            DocItemLabel.CODE,
+            DocItemLabel.FORMULA,
+            DocItemLabel.CAPTION,
+        }
+    return _PROTECTED_PAGE_NUMBER_LABELS
+
+
+def _page_height(doc: DoclingDocument, page_no: Optional[int]) -> float:
+    if not page_no:
+        return 0.0
+    page = getattr(doc, "pages", {}).get(page_no)
+    size = getattr(page, "size", None) if page is not None else None
+    return float(getattr(size, "height", 0.0) or 0.0)
+
+
+def _item_edge_band(item: Any, doc: DoclingDocument) -> Optional[str]:
+    """'top' or 'bottom' when the item sits in a page-edge band, None in the body, 'unknown' without a box."""
+    pages, region = _item_search_region(item, doc, {})
+    if region is None:
+        return "unknown"
+    page_no = pages[0] if pages else None
+    height = _page_height(doc, page_no)
+    if height <= 0:
+        return "unknown"
+    _left, bottom, _right, top = region
+    band = height * PAGE_NUMBER_EDGE_FRACTION
+    if top <= band or bottom <= band:
+        return "bottom"
+    if bottom >= height - band or top >= height - band:
+        return "top"
+    return None
+
+
+def _item_page_no(item: Any) -> Optional[int]:
+    pages = _item_page_numbers(item)
+    return pages[0] if pages else None
+
+
+def _is_page_furniture_label(item: Any) -> bool:
+    label = getattr(item, "label", None)
+    return label in (DocItemLabel.PAGE_FOOTER, DocItemLabel.PAGE_HEADER)
+
+
+def strip_running_page_numbers(doc: DoclingDocument) -> int:
+    """Remove running header/footer page numbers that leaked into the document.
+
+    Targets short items that are only a number, or 'Page N' style, sitting at the bottom
+    or top of the page, whose values increase with the PDF page number. A constant offset
+    between printed and PDF numbers is allowed, as are skipped pages. Body text, tables,
+    stat blocks, lists and headings are left alone. When provenance is missing, the page
+    sequence is used instead. Returns the number of items removed or trimmed.
+    """
+    from docling_core.types.doc.common.content_layer import ContentLayer
+
+    protected = _protected_page_number_labels()
+    candidates: List[Tuple[Any, int, int, Optional[str]]] = []
+    items_by_page: Dict[int, List[Any]] = {}
+
+    for item, _level in doc.iterate_items(included_content_layers=set(ContentLayer)):
+        page_no = _item_page_no(item)
+        if page_no:
+            items_by_page.setdefault(page_no, []).append(item)
+        label = getattr(item, "label", None)
+        if label in protected and not _is_page_furniture_label(item):
+            continue
+        text = str(getattr(item, "text", "") or "")
+        printed = parse_running_page_number(text)
+        if printed is None:
+            continue
+        band = _item_edge_band(item, doc)
+        if band is None:
+            continue
+        if page_no is None:
+            continue
+        candidates.append((item, page_no, printed, band))
+
+    if not candidates:
+        _trim_glued_page_numbers(doc, items_by_page, offset=None)
+        return 0
+
+    votes: Dict[int, int] = {}
+    for _item, page_no, printed, _band in candidates:
+        votes[printed - page_no] = votes.get(printed - page_no, 0) + 1
+    offset, matched = max(votes.items(), key=lambda kv: (kv[1], -abs(kv[0])))
+    furniture_only = all(_is_page_furniture_label(item) for item, _p, _n, _b in candidates)
+    if matched < PAGE_NUMBER_MIN_MATCHES and not furniture_only:
+        return 0
+
+    victims = []
+    seen = set()
+    for item, page_no, printed, band in candidates:
+        if printed - page_no != offset:
+            continue
+        if band == "unknown":
+            page_items = items_by_page.get(page_no) or []
+            if item not in (page_items[:1] + page_items[-1:]):
+                continue
+        key = id(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        victims.append(item)
+
+    removed = _trim_glued_page_numbers(doc, items_by_page, offset=offset)
+    if victims:
+        doc.delete_items(node_items=victims)
+        removed += len(victims)
+    return removed
+
+
+def _trim_glued_page_numbers(
+    doc: DoclingDocument,
+    items_by_page: Dict[int, List[Any]],
+    offset: Optional[int],
+) -> int:
+    """Trim a footer number glued to the last body text on a page, only when it is unambiguous."""
+    if offset is None:
+        return 0
+    trimmed = 0
+    protected = _protected_page_number_labels()
+    for page_no, items in items_by_page.items():
+        expected = page_no + offset
+        if expected <= 0 or not items:
+            continue
+        item = items[-1]
+        if getattr(item, "label", None) in protected:
+            continue
+        text = str(getattr(item, "text", "") or "")
+        if parse_running_page_number(text) is not None:
+            continue
+        m = re.search(rf"^(.*\S)\s+{expected}\s*$", text)
+        if not m:
+            continue
+        band = _item_edge_band(item, doc)
+        if band not in ("bottom", "unknown"):
+            continue
+        item.text = m.group(1)
+        trimmed += 1
+    return trimmed
+
+
 def format_watermark_for_console(text: str) -> str:
     """Hide order numbers in the console line: "Brian Umberger (Order #28754527)" -> "... (Order #…)"."""
     return re.sub(r"#\s*\w*\d\w*", "#…", text)
@@ -3648,6 +3830,11 @@ def convert_single_pdf(
             if pdf_has_digital_font_layer(pdf_path, page_range):
                 progress.update_message("Recovering bold and italic")
                 apply_digital_font_styles(doc, pdf_path, page_range)
+
+            try:
+                strip_running_page_numbers(doc)
+            except Exception:
+                pass
 
             image_mode = ImageRefMode.REFERENCED if not args.no_images else ImageRefMode.PLACEHOLDER
             # Flat ## headings (as Docling writes them), or each heading at its true level
