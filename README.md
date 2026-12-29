@@ -83,9 +83,9 @@ RPG2MD works on Intel Macs, Windows and Linux too. It uses PyTorch instead of ML
 Each run starts with a line that says what RPG2MD found, for example:
 
 ```text
-RPG2MD v2.0.0 | 🖥️  Hardware: Apple Silicon with MLX
-RPG2MD v2.0.0 | 🖥️  Hardware: CUDA GPU (NVIDIA GeForce RTX 4070)
-RPG2MD v2.0.0 | 🖥️  Hardware: CPU only (no GPU found, scanned PDFs will be slow)
+RPG2MD v2.1.0 | 🖥️  Hardware: Apple Silicon with MLX
+RPG2MD v2.1.0 | 🖥️  Hardware: CUDA GPU (NVIDIA GeForce RTX 4070)
+RPG2MD v2.1.0 | 🖥️  Hardware: CPU only (no GPU found, scanned PDFs will be slow)
 ```
 
 ---

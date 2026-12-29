@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-29
+
 ### Added
 - **Wizard Pipeline question.** Advanced Setup can pick Auto (detect each PDF), Digital (Docling Layout & Tables), Granite Docling v2 (500M), or Granite Docling v2 (2B), Rough scan. The choice matches `--pipeline`, appears on the Ready to Convert summary, and is saved in presets. Older presets without the field load as Auto. Choosing anything other than Auto skips the Scanned PDF scan-setting question.
 - **Conversion progress bar.** Long conversions show page progress in the terminal (`42/234 pages`) instead of a silent spinner. Redirected or non-TTY output prints plain progress lines and does not emit carriage-return or ANSI updates.
@@ -14,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Leaked running page numbers.** Docling sometimes labels a footer (or header) page number as body text, so it survives into the Markdown, often as a bold `**12**` line after font-style recovery. RPG2MD now drops short lines that are only a number, or `Page N` style, when they sit at the top or bottom of the page and increase with the PDF page number. A constant offset between printed and PDF numbers is allowed, and skipped pages are fine. Body numbers in stat blocks, tables, lists and headings stay. The same cleanup runs on `modular`, `granite-v2` and `granite-v2-2b`.
-- **Heading levels on PDFs with a flat bookmark list.** When every bookmark sits at the same outline depth, RPG2MD no longer treats each bookmark as H1 and pushes unmatched headings to H5/H6. Levels are ranked from font size and weight, bookmarks still mark section headings, unmatched headings follow nearby bookmarked sizes, and the result is compacted into H1-H4 without unused gaps. Nested bookmark outlines keep their existing depths. The same rebuild runs on digital PDFs converted with `granite-v2` or `granite-v2-2b`, matching Granite headings to PDF lines by provenance and text.
+- **Heading levels when bookmarks are flat or missing.** When every bookmark sits at the same outline depth, or the PDF has no bookmarks, RPG2MD no longer treats each bookmark as H1 and pushes unmatched headings to H5/H6. Levels are ranked from font size and weight, bookmarks still mark section headings, unmatched headings follow nearby bookmarked sizes, and the result is compacted into H1-H4 without unused gaps. Nested bookmark outlines keep their existing depths. The same rebuild runs on digital PDFs converted with `granite-v2` or `granite-v2-2b`, matching Granite headings to PDF lines by provenance and text.
 - **Forced `--pipeline` type label.** The Processing line now prints the detected PDF type (Digital or Scanned). When `--pipeline` is forced, a second line names the pipeline and model in use, so a digital book run through Granite is no longer labeled Scanned.
 - **Page progress on Granite Docling v2.** `granite-v2` and `granite-v2-2b` now drive the same page progress bar as the modular pipeline, including the VLM pipeline's per-page completion events.
 - **No Images** (`--no-images` / Keep images? No) no longer leaves `<!-- image -->` placeholders in the Markdown. Omitted pictures are dropped entirely, and surrounding headings, paragraphs, lists, tables and code keep normal spacing. Verified on both the digital (`modular`) and scanned (`granite-v2`) conversion paths, which share the same Markdown export.
