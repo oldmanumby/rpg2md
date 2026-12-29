@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Wizard Pipeline question.** Advanced Setup can pick Auto (detect each PDF), Digital (Docling Layout & Tables), Granite Docling v2 (500M), or Granite Docling v2 (2B), Rough scan. The choice matches `--pipeline`, appears on the Ready to Convert summary, and is saved in presets. Older presets without the field load as Auto. Choosing anything other than Auto skips the Scanned PDF scan-setting question.
 - **Conversion progress bar.** Long conversions show page progress in the terminal (`42/234 pages`) instead of a silent spinner. Redirected or non-TTY output prints plain progress lines and does not emit carriage-return or ANSI updates.
 - **Bold and italic on digital PDFs.** After conversion, RPG2MD reads character-level font names from the PDF and writes `**bold**`, `*italic*` and `***bold italic***` in paragraphs, list items and table cells. This runs on Docling Layout & Tables and on Granite Docling v2 whenever the PDF still has a visible digital text layer. Headings and code stay unwrapped. Unmatched text is left plain. Pure scans with no digital font layer skip the pass.
 
