@@ -394,7 +394,13 @@ python rpg2md.py --vlm none --no-headings
 
 ### Heading levels
 
-By default heading levels are automatic for each PDF: the PDF's bookmarks first, then heading numbers (`3`, `3.2`, `3.2.1`, or `Chapter 3`), then font sizes. Scanned PDFs have no font sizes to go on, so when they have no bookmarks or heading numbers, RPG2MD keeps the levels Granite Docling read from the page. Afterward, all headings are shifted up so the top one is `#`. A line starting with 🔖 in the console says which method was used. If the result is flat (every heading on one level), flat `##` headings are written and the console says so; try `--headings` or `--no-headings`.
+By default heading levels are automatic for each PDF. Properly nested bookmarks are used as they are. When the bookmarks are only one level deep (for example, ShadowHack's 96 flat bookmarks), they cannot show the book's hierarchy, so headings are ranked by font size and weight. Bookmarked headings act as section anchors, and the result is compacted to H1 to H4. When the PDF has no bookmarks, RPG2MD tries heading numbers (`3`, `3.2`, `3.2.1`, or `Chapter 3`) first, then font sizes.
+
+Granite runs (`granite-v2` / `granite-v2-2b`) on digital PDFs rebuild flat or missing outlines from font size and weight the same way. True scans have no font sizes to go on, so when they have no nested bookmarks or usable heading numbers, RPG2MD keeps the levels Granite Docling read from the page.
+
+Auto and Always on (`--headings`) give the same result when a PDF has bookmarks. They differ only in two cases: if the levels still come out flat, Auto writes `##` and warns, while Always on writes the real levels; and PDFs with no bookmarks, where Auto uses numbering and then fonts, while Always on uses Docling's full inference.
+
+Afterward, all headings are shifted up so the top one is `#`. A line starting with 🔖 in the console says which method was used. If Auto still comes out flat (every heading on one level), flat `##` headings are written and the console says so; try `--headings` or `--no-headings`.
 
 ---
 
@@ -433,7 +439,7 @@ The built-in SmolVLM model is small and captions are limited to 5 words. For bet
 
 RPG2MD leans on Docling's layout and heading analysis, so the Markdown is only as good as what the PDF gives it. Please check the output before you rely on it.
 
-- **Heading levels without bookmarks or numbers**: levels guessed from font size are often right for the top levels, but deeper levels (H3 to H6) can end up lumped together. Scanned PDFs often come out flat for the same reason.
+- **Heading levels from font size and weight**: when bookmarks are missing or only one level deep, levels ranked from the type are often right for the top levels, but similar sizes can still share a heading level, and the result is kept to H1 to H4. Scanned PDFs often come out flat because they have no font sizes to rank.
 - **Glued-together words**: when a word is split across a line break, RPG2MD can't always tell a real hyphen from a line-break hyphen, and some PDFs have no space where one should be (`psionicsusing`, `youmold`).
 - **Complex tables**: tables with several header rows, merged cells or unusual layouts can come out broken, or be saved as an image.
 - **Table of contents**: a book's contents pages often come out as a jumbled table, especially two-column contents, with page numbers in the wrong cells. Most people delete the table of contents from the Markdown after converting, since the headings already give the book's structure.
@@ -456,7 +462,7 @@ Docling does the heavy lifting: layout analysis, multi-column reading order, tab
 - **Numbered, meaningful image names** with captions as alt-text.
 - **Automatic store watermark removal**: a watermark line that repeats at the top or bottom of most pages, such as your name and order number, is removed from the Markdown and from saved images.
 - **Running page numbers**: footer or header numbers that leak into the Markdown are removed when they sit at the page edge and follow the book's page sequence.
-- **Heading levels** from bookmarks, heading numbers or font sizes, written at their true depth.
+- **Heading levels** from nested bookmarks, heading numbers, or font size and weight. Flat bookmark lists are ranked from the type and compacted to H1 to H4.
 - **Bold and italic on digital PDFs**: stock Docling drops inline font styles on digital PDFs, so emphasized words come out plain. RPG2MD reads those font styles back and writes `**bold**`, `*italic*` and `***bold italic***` in the Markdown. The same pass runs after Granite Docling when the PDF still has a digital text layer, and it skips pure scans.
 - **A short wizard and presets** instead of dozens of Docling options, plus a one-time model screen so runs never stall on a silent download.
 
