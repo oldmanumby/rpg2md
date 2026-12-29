@@ -566,8 +566,8 @@ def ensure_models_ready(pipelines: List[str], captions_builtin: bool) -> None:
 # ---------------------------------------------------------------------------
 
 # Settings a preset stores (RPG2MD 2.0). Keys from older presets that are not here
-# (pipeline, ocr, scale, naming_scheme, device, ...) are ignored with a note.
-PRESET_KEYS = ("vlm", "vlm_url", "vlm_model", "vlm_words", "no_images", "no_headings", "scan_quality")
+# (ocr, scale, naming_scheme, device, ...) are ignored with a note.
+PRESET_KEYS = ("vlm", "vlm_url", "vlm_model", "vlm_words", "no_images", "no_headings", "scan_quality", "pipeline")
 
 
 def get_presets_dir() -> Path:
@@ -609,6 +609,7 @@ def save_preset(
         "no_images": getattr(args, "no_images", False),
         "no_headings": normalize_headings_setting(getattr(args, "no_headings", HEADINGS_AUTO)),
         "scan_quality": getattr(args, "scan_quality", SCAN_STANDARD),
+        "pipeline": getattr(args, "pipeline", PIPELINE_AUTO) if getattr(args, "pipeline", PIPELINE_AUTO) in PIPELINE_CHOICES else PIPELINE_AUTO,
     }
 
     preset_file.write_text(json.dumps(preset_data, indent=2), encoding="utf-8")
@@ -618,8 +619,8 @@ def save_preset(
 def load_preset_file(preset_path: Path, args: Any, quiet: bool = False) -> Any:
     """Load a JSON preset file into the arguments namespace.
 
-    Only the settings RPG2MD 2.0 still uses are applied; older keys (pipeline, ocr, scale,
-    naming_scheme, ...) are ignored, with a one-line note.
+    Only the settings RPG2MD 2.0 still uses are applied; older keys (ocr, scale,
+    naming_scheme, ...) are ignored, with a one-line note. Missing pipeline defaults to auto.
     """
     if not preset_path.exists():
         print(f"Error: Preset file '{preset_path.name}' not found.", file=sys.stderr)
@@ -644,7 +645,11 @@ def load_preset_file(preset_path: Path, args: Any, quiet: bool = False) -> Any:
             v = "smolvlm"
         if k == "scan_quality" and v not in (SCAN_STANDARD, SCAN_ROUGH):
             v = SCAN_STANDARD
+        if k == "pipeline" and v not in PIPELINE_CHOICES:
+            v = PIPELINE_AUTO
         setattr(args, k, v)
+    if getattr(args, "pipeline", None) not in PIPELINE_CHOICES:
+        args.pipeline = PIPELINE_AUTO
     if ignored and not quiet:
         print(
             f"  ℹ️  Preset '{preset_path.stem}' has settings RPG2MD {__version__} no longer uses "
@@ -1137,6 +1142,32 @@ def display_path(path: Path) -> str:
         return str(path)
 
 
+PIPELINE_WIZARD_CHOICES = {
+    1: PIPELINE_AUTO,
+    2: "modular",
+    3: "granite-v2",
+    4: "granite-v2-2b",
+}
+PIPELINE_WIZARD_DEFAULTS = {value: idx for idx, value in PIPELINE_WIZARD_CHOICES.items()}
+
+
+def ask_pipeline(current: str = PIPELINE_AUTO) -> str:
+    """Ask which conversion pipeline to use (Advanced Setup)."""
+    default_idx = PIPELINE_WIZARD_DEFAULTS.get(current, 1)
+    choice = prompt_choice_custom(
+        "Pipeline:",
+        [
+            "Auto (detect each PDF)",
+            "Digital (Docling Layout & Tables)",
+            "Granite Docling v2 (500M)",
+            "Granite Docling v2 (2B), Rough scan",
+        ],
+        default_idx=default_idx,
+        prompt_label=f"Choice [DEFAULT={default_idx}]: "
+    )
+    return PIPELINE_WIZARD_CHOICES[choice]
+
+
 def ask_scan_quality(hardware_kind: str) -> str:
     """Ask Standard vs Rough scan for scanned PDFs (warns before Rough scan on CPU-only computers)."""
     choice = prompt_choice_custom(
@@ -1206,7 +1237,10 @@ def print_summary(args: argparse.Namespace, plan: List[Tuple[Path, str]], output
         type_label = "Scanned" if pdf_type == PDF_SCANNED else "Digital"
         print(f"  File        : {pdf_path.name}")
         print(f"  Type        : {type_label}")
-        if getattr(args, "pipeline", PIPELINE_AUTO) != PIPELINE_AUTO:
+        chosen = getattr(args, "pipeline", PIPELINE_AUTO)
+        if chosen == PIPELINE_AUTO:
+            print("  Pipeline    : auto (detect each PDF)")
+        else:
             print(f"  Pipeline    : {pipeline} ({get_pipeline_label(pipeline)})")
         print(f"  Output      : {display_path(output_dir / pdf_path.stem)}/")
     print(f"  Captions    : {captions}")
@@ -1281,6 +1315,10 @@ def run_interactive_wizard(args: argparse.Namespace, input_dir: Path, output_dir
         print(f"Error: Specified file not found: {missing[0]}", file=sys.stderr)
         sys.exit(1)
 
+    # Advanced Setup: pick the pipeline before detection so a forced choice skips the scan question
+    if is_advanced and not preset_loaded:
+        args.pipeline = ask_pipeline(getattr(args, "pipeline", PIPELINE_AUTO))
+
     detected: Dict[Path, str] = {}
     if args.pipeline == PIPELINE_AUTO:
         print(f"\nChecking {len(pdf_files)} PDF{'s' if len(pdf_files) != 1 else ''} in {input_dir.name}/...")
@@ -1288,8 +1326,12 @@ def run_interactive_wizard(args: argparse.Namespace, input_dir: Path, output_dir
             detected[pdf] = detect_pdf_type(pdf)
             print(f"  • {pdf.name}: {'Scanned' if detected[pdf] == PDF_SCANNED else 'Digital'}")
 
-    # 3. Scanned PDFs: Standard or Rough scan
-    if PDF_SCANNED in detected.values() and not (preset_loaded and getattr(args, "scan_quality", None)):
+    # 3. Scanned PDFs: Standard or Rough scan (Auto only; a chosen pipeline already decides the model)
+    if (
+        args.pipeline == PIPELINE_AUTO
+        and PDF_SCANNED in detected.values()
+        and not (preset_loaded and getattr(args, "scan_quality", None))
+    ):
         args.scan_quality = ask_scan_quality(hardware_kind)
 
     if not preset_loaded:

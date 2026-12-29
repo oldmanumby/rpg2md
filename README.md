@@ -184,9 +184,11 @@ Choice [DEFAULT=1]:
 ------------------------------------------------------------
   File        : Old_Module.pdf
   Type        : Scanned
+  Pipeline    : auto (detect each PDF)
   Output      : _output/Old_Module/
   File        : Rulebook.pdf
   Type        : Digital
+  Pipeline    : auto (detect each PDF)
   Output      : _output/Rulebook/
   Captions    : On (built-in SmolVLM)
   Keep images : Yes
@@ -199,9 +201,20 @@ Press Enter to start (Ctrl+C to cancel)...
 A few things only appear when they apply:
 
 - **Use a saved preset?** is the first question, but only once you have saved a preset (see [Presets](#-presets)).
-- **Scanned PDF detected** appears only when at least one PDF is a scan.
+- **Scanned PDF detected** appears only when at least one PDF is a scan and the pipeline is **Auto**. If you pick a pipeline yourself, that question is skipped.
 - **Output already exists (...). Overwrite?** appears on the summary screen only when a book has been converted before. Answer **N** to skip those books.
-- **Advanced Setup** adds two questions after the caption question:
+- **Advanced Setup** asks which pipeline to use after the PDFs are found, then adds two questions after the caption question:
+
+```text
+Pipeline:
+[1] Auto (detect each PDF)
+[2] Digital (Docling Layout & Tables)
+[3] Granite Docling v2 (500M)
+[4] Granite Docling v2 (2B), Rough scan
+Choice [DEFAULT=1]:
+```
+
+**Auto** is the default: RPG2MD checks each PDF and picks the model for you. **Digital** uses Docling Layout & Tables for every PDF. **Granite Docling v2 (500M)** and **Granite Docling v2 (2B), Rough scan** use those models for every PDF. The summary screen shows the pipeline you chose.
 
 ```text
 ------------------------------------------------------------
@@ -250,7 +263,7 @@ Before converting, RPG2MD checks each PDF (up to 30 pages, spread through the bo
 | Scanned (Standard) | Granite Docling v2 (500M) | Reads the page pictures. Ignores any OCR text layer, which is often poor. |
 | Rough scan | Granite Docling v2 (2B) | Slower but more accurate on rough, faded or crooked scans. Up to 6 GB download. |
 
-A scanned PDF uses **Standard** unless you choose **Rough scan** in the wizard (or save it in a preset). To skip the detection and use one model for every PDF in a run, use `--pipeline`:
+A scanned PDF uses **Standard** unless you choose **Rough scan** in the wizard (or save it in a preset). To skip the detection and use one model for every PDF in a run, pick a pipeline in **Advanced Setup**, or use `--pipeline`:
 
 ```bash
 python rpg2md.py --pipeline modular        # Docling Layout & Tables for every PDF
@@ -333,7 +346,7 @@ A preset saves your wizard answers so you can reuse them.
   ```
   Options you add on the command line override the preset.
 
-A preset stores the caption choice (and your AI server address and model), the caption length, whether images are kept, the heading-level setting and the scan setting (Standard or Rough scan). Presets from RPG2MD 1.x still load. Settings that no longer exist (such as the pipeline, OCR engine, image scale or naming scheme) are ignored, with a one-line note.
+A preset stores the caption choice (and your AI server address and model), the caption length, whether images are kept, the heading-level setting, the scan setting (Standard or Rough scan) and the pipeline. Older presets without a pipeline still load and use **Auto**. Presets from RPG2MD 1.x still load. Settings that no longer exist (such as the OCR engine, image scale or naming scheme) are ignored, with a one-line note.
 
 ---
 
